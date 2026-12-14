@@ -1,4 +1,4 @@
-# run-tests.ps1 - dependency-free tests for the parsing / matching logic.
+﻿# run-tests.ps1 - dependency-free tests for the parsing / matching logic.
 # The daemon is dot-sourced in -TestLib mode: functions are defined, but no
 # process, tray, hotkey or mutex work happens.
 param()
@@ -72,6 +72,16 @@ Assert ($null -ne $r -and $r.op_end -eq 150) 'matching is case-insensitive'
 
 $r = Match-Rules 'D:\Nowhere\x.mkv'
 Assert ($null -eq $r) 'unknown file -> no rule'
+
+# ---- episode number parsing ----
+Assert ((Get-EpisodeNo 'D:\Anime\Show\S01E22.mkv') -eq 22) 'S01E22 -> 22 (season digits are not the episode)'
+Assert ((Get-EpisodeNo 'D:\Anime\Show\Show.S01E05.1080p.mkv') -eq 5) 'Show.S01E05.1080p -> 5'
+Assert ((Get-EpisodeNo 'D:\Anime\Show\S02.E13.mkv') -eq 13) 'S02.E13 -> 13'
+Assert ((Get-EpisodeNo 'D:\Anime\Show\第05集.mkv') -eq 5) '第05集 -> 5'
+Assert ((Get-EpisodeNo 'D:\Anime\Show\EP07.mkv') -eq 7) 'EP07 -> 7'
+Assert ((Get-EpisodeNo 'D:\Anime\Show\02.mkv') -eq 2) 'bare 02 -> 2'
+Assert ((Get-EpisodeNo 'D:\Anime\Show\02 [1080p].mkv') -eq 2) 'bare 02 with 1080p tag -> 2'
+Assert ((Get-EpisodeNo 'D:\Anime\Show\no-episode-here.mkv') -eq 0) 'no number -> 0'
 
 # ---- Save-IniValue ----
 Save-IniValue $fixture 'Show A' 'op_end' '160'

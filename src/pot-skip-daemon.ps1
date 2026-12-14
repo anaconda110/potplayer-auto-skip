@@ -291,7 +291,18 @@ function Get-SeriesName([string]$path) {
 
 function Get-EpisodeNo([string]$path) {
     $base = [IO.Path]::GetFileNameWithoutExtension($path)
-    $m = [regex]::Match($base, '(?<!\d)(\d{1,3})(?!\d)')
+    # SxxExx 优先：S01E22 里的 E22 才是集数，season 的 01 不是
+    # （老实现取第一个数字，S01E22 会得到 1，配合 apply_from=2 等于永不自跳）
+    $m = [regex]::Match($base, '(?i)(?:^|[^0-9A-Za-z])S\d{1,2}[\s._-]*E(?:P)?[\s._-]*(\d{1,4})(?!\d)')
+    if ($m.Success) { return [int]$m.Groups[1].Value }
+    # 第05集 / 第12话
+    $m = [regex]::Match($base, '第\s*(\d{1,4})\s*[集话話]')
+    if ($m.Success) { return [int]$m.Groups[1].Value }
+    # EP07 / E07 / Ep.05（不粘在别的字母上）
+    $m = [regex]::Match($base, '(?i)(?:^|[^A-Za-z])E(?:P)?[\s._-]*(\d{1,4})(?!\d)')
+    if ($m.Success) { return [int]$m.Groups[1].Value }
+    # 裸数字：02.mkv / 01-02.mkv —— 取第一个，避免 1080p 之类被当成集数
+    $m = [regex]::Match($base, '(?<!\d)(\d{1,4})(?!\d)')
     if ($m.Success) { return [int]$m.Groups[1].Value }
     return 0
 }
