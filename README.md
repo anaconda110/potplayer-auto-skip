@@ -48,6 +48,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 |---|---|---|
 | OP 刚结束 | `Ctrl+Alt+O` | `op_end`（片头时间）——**O** = OP，OP 到此为止 |
 | ED 刚开始 | `Ctrl+Alt+E` | `ed_start`（片尾时间）——**E** = ED，ED 从这开始 |
+| ED 刚开始（按剩余算） | `Ctrl+Alt+Shift+T` | `ed_from_end`（离结尾还有多少秒）——**T** = Tail |
 
 热键是全局的，播放器在后台也有效；按键后托盘气泡确认，数值自动写入 `skip.ini` 对应剧集段，**全程不用手输数字**。从第 2 集起自动生效：打开/换集直接落在正片，播到片尾就跳过进下一集。
 
@@ -73,6 +74,16 @@ ed_start = 22:10   ; 片尾时间：播到这里就跳过片尾，进下一集
   ```ini
   op_start = 0:45
   ```
+- **片头位置每集不一样**（有的集有冷开场、有的没有、长度还变）：别用固定时间，改用**声音指纹**定位
+  ```powershell
+  powershell -File tools\learn-fp.ps1 -File "D:\Anime\Show\S01E01.mkv" -OpStart 0 -OpEnd 1:42
+  ```
+  它把这一集 `[op_start, op_end]` 切成 chromaprint 指纹，写进 `skip.ini` 同目录 `fp\<剧名>.op.fp`，并在该剧段里写 `op_fp = fp\<剧名>.op.fp`。之后每集开头守护用指纹在这一集里找 OP 的真实起点（默认在前 480 秒里找，`op_search` 可改），再跳到 OP 结束——冷开场多长都不影响；找不到就自动退回 `op_start`/`op_end` 的固定时间。需要 PATH 里有 `ffmpeg.exe`。
+- **片尾位置每集不一样**（结尾有时多一段预告/彩蛋、片长也不一样）：用 `ed_from_end`，按“离结尾还剩多少秒”触发
+  ```ini
+  ed_from_end = 2:30
+  ```
+  播到片尾开始时按 `Ctrl+Alt+Shift+T` 即可记录。`ed_end` 仍然有效（跳到固定位置而不是集尾）。
 - **保留片尾彩蛋**（ED 后的预告/end card）：加 `ed_end`，越过 `ed_start` 后跳到它而不是集尾；热键 `Ctrl+Alt+Shift+E` 记录
   ```ini
   ed_end = 23:20
@@ -86,6 +97,7 @@ ed_start = 22:10   ; 片尾时间：播到这里就跳过片尾，进下一集
   op_end = Ctrl+Alt+O
   ed_start = Ctrl+Alt+E
   ed_end = Ctrl+Alt+Shift+E
+  ed_tail = Ctrl+Alt+Shift+T
   toggle = Ctrl+Alt+S
   ```
   支持 Ctrl/Alt/Shift/Win 组合 字母/数字/F1-F24。注册失败（被别的程序占用）会写进日志。

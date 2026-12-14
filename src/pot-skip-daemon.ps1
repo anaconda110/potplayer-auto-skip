@@ -152,6 +152,98 @@ function Format-Sec([double]$s) {
     return ('{0}{1}:{2:00.0}' -f $neg, $m, $r)
 }
 
+# ---------- 声音指纹（chromaprint）：按内容定位 OP，冷开场多长都不影响 ----------
+$script:FpHop = 0.125          # chromaprint raw: 8 个子指纹/秒
+$script:Ffmpeg = $null
+
+function Get-FfmpegPath {
+    if ($null -ne $script:Ffmpeg) { return $script:Ffmpeg }
+    $script:Ffmpeg = ''
+    $c = Get-Command 'ffmpeg.exe' -ErrorAction SilentlyContinue
+    if ($c) { $script:Ffmpeg = $c.Source }
+    return $script:Ffmpeg
+}
+
+function Resolve-IniPath([string]$p) {
+    if ([string]::IsNullOrWhiteSpace($p)) { return '' }
+    if ([IO.Path]::IsPathRooted($p)) { return $p }
+    return (Join-Path (Split-Path -Parent $script:IniPath) $p)
+}
+
+# chromaprint raw -> uint32[]（小端）
+function Read-FpFile([string]$path) {
+    if (-not (Test-Path $path)) { return $null }
+    $bytes = [IO.File]::ReadAllBytes($path)
+    if ($bytes.Length -lt 16) { return $null }
+    $n = [int][math]::Floor($bytes.Length / 4)
+    $arr = New-Object 'uint32[]' $n
+    [Buffer]::BlockCopy($bytes, 0, $arr, 0, $n * 4)
+    return , $arr
+}
+
+# 在 cand 里找 ref 出现的偏移（投票法）。返回 @{ offset; votes; coverage } 或 $null
+function Get-FpOffset($ref, $cand) {
+    if ($null -eq $ref -or $null -eq $cand) { return $null }
+    if ($ref.Length -lt 32 -or $cand.Length -lt $ref.Length) { return $null }
+    $pos = @{}
+    for ($j = 0; $j -lt $cand.Length; $j++) {
+        $h = $cand[$j]
+        $lst = $pos[$h]
+        if ($null -eq $lst) {
+            $lst = New-Object 'System.Collections.Generic.List[int]'
+            $pos[$h] = $lst
+        }
+        $lst.Add($j)
+    }
+    $votes = @{}
+    for ($i = 0; $i -lt $ref.Length; $i++) {
+        $lst = $pos[$ref[$i]]
+        if ($null -eq $lst) { continue }
+        for ($k = 0; $k -lt $lst.Count; $k++) {
+            $off = $lst[$k] - $i
+            if ($votes.ContainsKey($off)) { $votes[$off] = $votes[$off] + 1 } else { $votes[$off] = 1 }
+        }
+    }
+    if ($votes.Count -eq 0) { return $null }
+    $bestOff = 0
+    $best = 0
+    foreach ($k in $votes.Keys) {
+        if ($votes[$k] -gt $best) { $best = $votes[$k]; $bestOff = $k }
+    }
+    return @{ offset = [int]$bestOff; votes = [int]$best; coverage = [double]$best / $ref.Length }
+}
+
+# 把文件前 seconds 秒转成 chromaprint raw，返回临时文件路径或 $null
+function New-FpOfFile([string]$file, [double]$seconds, [string]$outPath) {
+    $ff = Get-FfmpegPath
+    if (-not $ff) { return $null }
+    $a = @('-hide_banner', '-loglevel', 'error', '-nostdin', '-t', ('{0:0.###}' -f $seconds),
+        '-i', $file, '-map', '0:a:0', '-ac', '1', '-ar', '11025',
+        '-f', 'chromaprint', '-fp_format', 'raw', $outPath, '-y')
+    $p = Start-Process -FilePath $ff -ArgumentList $a -Wait -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
+    if (-not $p -or $p.ExitCode -ne 0 -or -not (Test-Path $outPath)) { return $null }
+    return $outPath
+}
+
+# 在 file 的前 searchSec 秒里找参考指纹，返回 @{ start; len; coverage }（秒）或 $null
+function Find-OpInFile([string]$file, [string]$fpPath, [double]$searchSec, [double]$refLen) {
+    $ref = Read-FpFile $fpPath
+    if ($null -eq $ref) { return $null }
+    if ($searchSec -le 0) { $searchSec = 480 }
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('potskip-fp-' + [guid]::NewGuid().ToString('N') + '.bin')
+    try {
+        if (-not (New-FpOfFile $file $searchSec $tmp)) { return $null }
+        $cand = Read-FpFile $tmp
+        $r = Get-FpOffset $ref $cand
+        if ($null -eq $r) { return $null }
+        $len = $refLen
+        if ($len -le 0) { $len = $ref.Length * $script:FpHop }
+        return @{ start = [double]$r.offset * $script:FpHop; len = $len; coverage = $r.coverage }
+    } finally {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # ---------- INI 读写 ----------
 function Read-IniFile([string]$path) {
     $ini = @{}
@@ -227,14 +319,19 @@ function Get-Rules {
         $os = Get-TimeSeconds $s['op_start']
         $es = Get-TimeSeconds $s['ed_start']
         $ee = Get-TimeSeconds $s['ed_end']
+        $ofp = ''
+        if ($s['op_fp']) { $ofp = $s['op_fp'].Trim() }
+        $efe = Get-TimeSeconds $s['ed_from_end']
+        $osrch = Get-TimeSeconds $s['op_search']
+        if ($osrch -le 0) { $osrch = 480 }
         $af = $defApply
         if ($s['apply_from']) { $af = [int](Get-TimeSeconds $s['apply_from']) }
         if ($sec.Contains('\')) {
             $parent = $sec.Split('\')[0]
             $ep = $sec.Substring($sec.IndexOf('\') + 1)
-            $eprules += @{ section = $parent; ep = $ep; op_start = $os; op_end = $op; ed_start = $es; ed_end = $ee; apply_from = $af }
+            $eprules += @{ section = $parent; ep = $ep; op_start = $os; op_end = $op; ed_start = $es; ed_end = $ee; apply_from = $af; op_fp = $ofp; ed_from_end = $efe; op_search = $osrch }
         } else {
-            $rules += @{ section = $sec; op_start = $os; op_end = $op; ed_start = $es; ed_end = $ee; apply_from = $af }
+            $rules += @{ section = $sec; op_start = $os; op_end = $op; ed_start = $es; ed_end = $ee; apply_from = $af; op_fp = $ofp; ed_from_end = $efe; op_search = $osrch }
         }
     }
     $script:Rules = $rules
@@ -259,8 +356,10 @@ function Match-Rules([string]$path) {
             }
         }
         if ($epBest) {
-            $m = @{ section = $best.section; op_start = $best.op_start; op_end = $best.op_end; ed_start = $best.ed_start; ed_end = $best.ed_end; apply_from = $best.apply_from }
+            $m = @{ section = $best.section; op_start = $best.op_start; op_end = $best.op_end; ed_start = $best.ed_start; ed_end = $best.ed_end; apply_from = $best.apply_from; op_fp = $best.op_fp; ed_from_end = $best.ed_from_end; op_search = $best.op_search }
             foreach ($k in @('op_start', 'op_end', 'ed_start', 'ed_end')) { if ($epBest[$k] -gt 0) { $m[$k] = $epBest[$k] } }
+            if ($epBest.op_fp) { $m.op_fp = $epBest.op_fp }
+            if ($epBest.ed_from_end -gt 0) { $m.ed_from_end = $epBest.ed_from_end }
             if ($epBest.apply_from -gt 0) { $m.apply_from = $epBest.apply_from }
             return $m
         }
@@ -345,13 +444,14 @@ function Get-HotkeySpecs([hashtable]$ini) {
         op_end = 'Ctrl+Alt+O'          # O = OP: mark where the OP ends
         ed_start = 'Ctrl+Alt+E'        # E = ED: mark where the ED starts
         ed_end = 'Ctrl+Alt+Shift+E'    # the other end of the ED
+        ed_tail = 'Ctrl+Alt+Shift+T'   # T = Tail: mark where the ED starts, counted from the file end
         toggle = 'Ctrl+Alt+S'          # S = Skip: pause/resume
     }
     $sec = @{}
     if ($ini -and $ini['hotkeys']) { $sec = $ini['hotkeys'] }
     $out = @()
     $id = 1
-    foreach ($action in @('op_end', 'ed_start', 'ed_end', 'toggle')) {
+    foreach ($action in @('op_end', 'ed_start', 'ed_end', 'ed_tail', 'toggle')) {
         $spec = $defaults[$action]
         if ($sec[$action.ToLower()]) { $spec = $sec[$action.ToLower()] }
         $hk = ConvertTo-Hotkey $spec
@@ -444,8 +544,22 @@ $form.add_Hotkey({
         }
         $sec = Match-SeriesSection $path
         if (-not $sec) { $sec = Get-SeriesName $path }
-        $val = [math]::Round($cur / 100.0) / 10.0
         $key = $hk.action
+        if ($key -eq 'ed_tail') {
+            # 片尾从"离结尾还有多久"记起：片长/彩蛋/预告长度变了也不会错位
+            $total = [PotApi]::Query($script:Pot, 0x5002)
+            if ($total -le $cur) {
+                Show-Balloon 'PotPlayer 跳过守护' '拿不到片长，稍后再按一次'
+                return
+            }
+            $val = [math]::Round(($total - $cur) / 100.0) / 10.0
+            Save-IniValue $script:IniPath $sec 'ed_from_end' ('{0:0.0}' -f $val)
+            Get-Rules
+            Show-Balloon '已记录' ('[{0}] 片尾(从结尾算) = {1}' -f $sec, (Format-Sec $val))
+            Write-Log ('capture: [{0}] ed_from_end = {1}s  <- {2}' -f $sec, $val, [IO.Path]::GetFileName($path))
+            return
+        }
+        $val = [math]::Round($cur / 100.0) / 10.0
         Save-IniValue $script:IniPath $sec $key ('{0:0.0}' -f $val)
         Get-Rules
         Show-Balloon '已记录' ('[{0}] {1} = {2}' -f $sec, $key, (Format-Sec $val))
@@ -507,7 +621,7 @@ $timer.add_Tick({
         if (-not $fname) { return }
 
         if (-not $script:St -or $script:St.path -cne $fname) {
-            $script:St = @{ path = $fname; opPending = $true; lastOpTry = [datetime]::MinValue; openedAt = [datetime]::Now; edDone = $false; opStartDone = $false; prevCur = -1L }
+            $script:St = @{ path = $fname; opPending = $true; lastOpTry = [datetime]::MinValue; openedAt = [datetime]::Now; edDone = $false; opStartDone = $false; prevCur = -1L; opDet = $null; opDetTried = $false }
             Write-Log ('now-playing: ' + $fname)
         }
 
@@ -519,8 +633,38 @@ $timer.add_Tick({
         $ep = Get-EpisodeNo $fname
         if ($rule.apply_from -gt 1 -and ($ep -eq 0 -or $ep -lt $rule.apply_from)) { $script:St.prevCur = $cur; return }
 
+        # --- 片头 C：指纹定位（op_fp 存在时，自动适应冷开场长度） ---
+        if ($rule.op_fp -and -not $script:St.opDetTried) {
+            $script:St.opDetTried = $true
+            $fpPath = Resolve-IniPath $rule.op_fp
+            $refLen = 0
+            if ($rule.op_end -gt $rule.op_start) { $refLen = $rule.op_end - $rule.op_start }
+            $det = Find-OpInFile $fname $fpPath $rule.op_search $refLen
+            if ($det) {
+                $script:St.opDet = $det
+                Write-Log ('op-detect: start={0} len={1} cov={2:P0} ({3})' -f (Format-Sec $det.start), (Format-Sec $det.len), $det.coverage, [IO.Path]::GetFileName($fname))
+            } else {
+                Write-Log ('op-detect: no match, fall back to fixed times ({0})' -f [IO.Path]::GetFileName($fname))
+            }
+        }
+        if ($script:St.opDet -and -not $script:St.opStartDone) {
+            $oss = [long]($script:St.opDet.start * 1000)
+            $oee = [long](($script:St.opDet.start + $script:St.opDet.len) * 1000)
+            if ($cur -lt ($oss - 500)) {
+                # 还没到 OP：继续放（冷开场照常播）
+            } elseif ($cur -lt ($oee - 800)) {
+                if ([PotApi]::Seek($script:Pot, $oee)) {
+                    Write-Log ('skip-op-fp: {0} -> {1} ({2})' -f (Format-Sec ($cur / 1000)), (Format-Sec ($oee / 1000)), [IO.Path]::GetFileName($fname))
+                }
+                $script:St.opStartDone = $true
+                $cur = $oee
+            } else {
+                $script:St.opStartDone = $true
+            }
+        }
+
         # --- 片头 A：无 op_start 时，换集后若还没播到 op_end，跳过去（含冷开+OP） ---
-        if ($rule.op_start -le 0 -and $rule.op_end -gt 0 -and $script:St.opPending) {
+        if (-not $script:St.opDet -and $rule.op_start -le 0 -and $rule.op_end -gt 0 -and $script:St.opPending) {
             $opMs = [long]($rule.op_end * 1000)
             $now = [datetime]::Now
             if ($cur -gt ($opMs + 2000)) {
@@ -539,7 +683,7 @@ $timer.add_Tick({
         }
 
         # --- 片头 B：有 op_start 时，冷开正常播，自然播放越过 op_start 才跳到 op_end（只跳 OP，保留冷开） ---
-        if ($rule.op_start -gt 0 -and $rule.op_end -gt $rule.op_start -and -not $script:St.opStartDone) {
+        if (-not $script:St.opDet -and $rule.op_start -gt 0 -and $rule.op_end -gt $rule.op_start -and -not $script:St.opStartDone) {
             $oss = [long]($rule.op_start * 1000)
             if ($script:St.prevCur -ge 0 -and $script:St.prevCur -lt $oss -and $cur -ge $oss -and ($cur - $script:St.prevCur) -lt 3000) {
                 $script:St.opStartDone = $true
@@ -568,6 +712,23 @@ $timer.add_Tick({
                         Write-Log ('skip-ed: -> {0} ({1})' -f (Format-Sec ($target / 1000)), [IO.Path]::GetFileName($fname))
                     }
                 }
+                $cur = $target
+            }
+        }
+
+        # --- 片尾 B：ed_from_end —— 剩余时间到 N 秒就跳走，适应"结尾有时多一段"，与片长/彩蛋无关 ---
+        if ($rule.ed_from_end -gt 0 -and -not $script:St.edDone) {
+            $remain = $total - $cur
+            if ($remain -le ($rule.ed_from_end * 1000) -and $remain -gt 1200) {
+                if ($rule.ed_end -gt 0) {
+                    $target = [long][math]::Min($rule.ed_end * 1000, $total - 600)
+                } else {
+                    $target = [long]($total - 700)
+                }
+                if ([PotApi]::Seek($script:Pot, $target)) {
+                    Write-Log ('skip-ed-tail: remain {0} -> {1} ({2})' -f (Format-Sec ($remain / 1000)), (Format-Sec ($target / 1000)), [IO.Path]::GetFileName($fname))
+                }
+                $script:St.edDone = $true
                 $cur = $target
             }
         }

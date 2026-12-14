@@ -107,10 +107,51 @@ Assert ($hk.vk -eq 0x37) 'digit 7 -> VK_7'
 Assert ($null -eq (ConvertTo-Hotkey '')) 'empty spec rejected'
 Assert ($null -eq (ConvertTo-Hotkey 'Ctrl+Foo')) 'unknown key rejected'
 $specs = Get-HotkeySpecs @{}
-Assert ($specs.Count -eq 4 -and $specs[0].spec -eq 'Ctrl+Alt+O' -and $specs[3].action -eq 'toggle') 'default hotkey specs'
+Assert ($specs.Count -eq 5 -and $specs[0].spec -eq 'Ctrl+Alt+O' -and $specs[4].action -eq 'toggle') 'default hotkey specs'
+Assert (($specs | Where-Object { $_.action -eq 'ed_tail' }).spec -eq 'Ctrl+Alt+Shift+T') 'ed_tail hotkey default'
 $specs2 = Get-HotkeySpecs @{ hotkeys = @{ ed_start = 'Ctrl+Alt+9' } }
 Assert ($specs2[1].vk -eq 0x39) '[hotkeys] overrides a single action'
 Assert ($specs2[0].spec -eq 'Ctrl+Alt+O') 'other actions keep defaults'
+
+# ---- 指纹投票偏移 ----
+$ref = New-Object 'uint32[]' 200
+for ($i = 0; $i -lt $ref.Length; $i++) { $ref[$i] = [uint32]($i * 7 + 1) }
+$cand = New-Object 'uint32[]' 600
+for ($i = 0; $i -lt $cand.Length; $i++) { $cand[$i] = [uint32](100000 + $i * 13) }
+$shift = 137
+for ($i = 0; $i -lt $ref.Length; $i++) { $cand[$shift + $i] = $ref[$i] }
+$hit = Get-FpOffset $ref $cand
+Assert ($null -ne $hit -and $hit.offset -eq $shift) 'fingerprint offset found'
+Assert ($hit.coverage -ge 0.99) 'fingerprint coverage full on identical block'
+$miss = New-Object 'uint32[]' 600
+for ($i = 0; $i -lt $miss.Length; $i++) { $miss[$i] = [uint32](500000 + $i * 17) }
+$none = Get-FpOffset $ref $miss
+Assert ($null -eq $none -or $none.coverage -lt 0.05) 'no shared block -> negligible coverage'
+
+# ---- op_fp / ed_from_end 解析 ----
+$fixture2 = Join-Path $tmp 'skip2.ini'
+$body2 = @'
+[global]
+enabled = 1
+
+[Show FP]
+op_start = 5
+op_end = 95
+op_fp = fp\show fp.op.fp
+op_search = 600
+ed_from_end = 150
+'@
+[IO.File]::WriteAllText($fixture2, $body2, (New-Object System.Text.UTF8Encoding($true)))
+$script:IniPath = $fixture2
+Get-Rules
+$fpRule = Match-Rules 'D:\Anime\Show FP\03.mkv'
+Assert ($fpRule.op_fp -eq 'fp\show fp.op.fp') 'op_fp parsed'
+Assert ($fpRule.op_search -eq 600) 'op_search parsed'
+Assert ($fpRule.ed_from_end -eq 150) 'ed_from_end parsed'
+$resolved = Resolve-IniPath $fpRule.op_fp
+Assert ($resolved -eq (Join-Path $tmp 'fp\show fp.op.fp')) 'relative op_fp resolves against ini dir'
+$abs = 'C:\x\y.op.fp'
+Assert ((Resolve-IniPath $abs) -eq $abs) 'absolute op_fp kept'
 
 Remove-Item $tmp -Recurse -Force
 Write-Output ('{0} passed, {1} failed' -f $script:pass, $script:fail)
