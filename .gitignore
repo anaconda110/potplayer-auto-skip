@@ -3,3 +3,4 @@ skip.ini
 log.txt
 hwnd.txt
 *.log
+skip.ini.bak
