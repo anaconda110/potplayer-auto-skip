@@ -17,8 +17,8 @@
 #   Ctrl+Alt+E          capture current time as ed_start (E = ED starts here)
 #   Ctrl+Alt+Shift+E    capture current time as ed_end   (other end of the ED)
 #   Ctrl+Alt+S          pause/resume skipping            (S = Skip)
-# Tray icon: pause/resume, quit. Config: skip.ini next to this file (hot reload;
-# hotkey changes need a restart).
+# Tray icon: pause/resume, quit. Config: %LOCALAPPDATA%\PotSkip\skip.ini (override with
+# <script dir>\data-dir.txt or -Ini). Hot reload; hotkey changes need a restart.
 
 param(
     [string]$Ini,
@@ -33,9 +33,29 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $script:Dir = $PSScriptRoot
-if (-not $Ini) { $Ini = Join-Path $Dir 'skip.ini' }
+# 代码和数据分离：代码可以装在 Program Files（对普通进程只读），
+# 配置/日志/指纹必须放在可写目录，否则热键校准和日志全部失败。
+# install.ps1 把数据目录写进 <代码目录>\data-dir.txt；没有就用 %LOCALAPPDATA%\PotSkip。
+function Resolve-DataDir([string]$codeDir) {
+    $p = Join-Path $codeDir 'data-dir.txt'
+    if (Test-Path -LiteralPath $p) {
+        try {
+            $t = [IO.File]::ReadAllText($p).Trim()
+            if ($t) { return $t }
+        } catch {}
+    }
+    return (Join-Path $env:LOCALAPPDATA 'PotSkip')
+}
+
+$script:DataDir = Resolve-DataDir $script:Dir
+if (-not $TestLib) {
+    try {
+        if (-not (Test-Path -LiteralPath $script:DataDir)) { New-Item -ItemType Directory -Force -Path $script:DataDir | Out-Null }
+    } catch {}
+}
+if (-not $Ini) { $Ini = Join-Path $script:DataDir 'skip.ini' }
 $script:IniPath = $Ini
-$script:LogFile = Join-Path $Dir 'log.txt'
+$script:LogFile = Join-Path $script:DataDir 'log.txt'
 
 # ---------- C# 辅助（PotPlayer SDK 消息 + 消息窗口） ----------
 if (-not ('PotApi' -as [type])) {
@@ -52,13 +72,41 @@ public class PotApi {
     public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     public const uint SMTO_ABORTIFHUNG = 0x0002;
 
-    // POT_GET_xxx：返回值即数据（ms / 状态）
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")]
+    static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassNameW(IntPtr hWnd, StringBuilder sb, int max);
+
+    // 最小化到托盘（SW_HIDE）时 Process.MainWindowHandle 返回 0，但窗口还在。
+    // 按进程号找类名以 "PotPlayer" 开头的顶层窗口。
+    public static IntPtr FindWindowForPid(int pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            uint p;
+            GetWindowThreadProcessId(h, out p);
+            if (p != (uint)pid) { return true; }
+            StringBuilder sb = new StringBuilder(64);
+            GetClassNameW(h, sb, 64);
+            if (sb.ToString().StartsWith("PotPlayer")) { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    // POT_GET_xxx：返回值即数据（ms / 状态）；-1 失败，-3 权限不足（对方提权了）
     public static long Query(IntPtr pot, uint id) {
         IntPtr res;
-        if (SendMessageTimeoutW(pot, 0x400, (IntPtr)(long)id, IntPtr.Zero, SMTO_ABORTIFHUNG, 1500, out res) == IntPtr.Zero) return -1;
+        IntPtr rv = SendMessageTimeoutW(pot, 0x400, (IntPtr)(long)id, IntPtr.Zero, SMTO_ABORTIFHUNG, 300, out res);
+        if (rv == IntPtr.Zero) {
+            if (Marshal.GetLastWin32Error() == 5) { return -3; }   // ERROR_ACCESS_DENIED (UIPI)
+            return -1;
+        }
         return res.ToInt64();
     }
-    // POT_SET_CURRENT_TIME 0x5005
+    // POT_SET_CURRENT_TIME 0x5005（每次只跳一次，慢点没关系，别把跳转等失败）
     public static bool Seek(IntPtr pot, long ms) {
         IntPtr res;
         return SendMessageTimeoutW(pot, 0x400, (IntPtr)0x5005, (IntPtr)ms, SMTO_ABORTIFHUNG, 1500, out res) != IntPtr.Zero;
@@ -71,6 +119,8 @@ public class SkipForm : Form {
     public struct COPYDATASTRUCT { public IntPtr dwData; public int cbData; public IntPtr lpData; }
     [DllImport("user32.dll")]
     static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
     [DllImport("user32.dll")]
     public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
     [DllImport("user32.dll")]
@@ -110,14 +160,24 @@ public class SkipForm : Form {
     // POT_GET_PLAYFILE_NAME 0x6020：发请求，回复以 WM_COPYDATA 到本窗口（调用方需泵消息）
     public void RequestFileName(IntPtr pot) {
         FileNameReply = null;
-        SendMessageW(pot, 0x400, (IntPtr)0x6020, this.Handle);
+        IntPtr res;
+        // 必须带超时：无界 SendMessageW 遇上卡住的播放器会把整个消息泵（托盘/热键/轮询）一起冻住
+        SendMessageTimeoutW(pot, 0x400, (IntPtr)0x6020, this.Handle, 0x0002, 300, out res);
     }
 }
 '@
 }
 
 # ---------- 日志 ----------
+# 日志会落盘：WebDAV/HTTP 播放时 now-playing 是完整 URL，里面的账号密码必须抹掉
+function Hide-Credentials([string]$s) {
+    if ([string]::IsNullOrEmpty($s)) { return $s }
+    return [regex]::Replace($s, '://[^/@\s]+@', '://***@')
+}
+
 function Write-Log([string]$msg) {
+    if ($TestLib) { return }   # 测试 dot-source 时不要往仓库目录写 log.txt
+    $msg = Hide-Credentials $msg
     try {
         if ((Test-Path $script:LogFile) -and ((Get-Item $script:LogFile).Length -gt 512KB)) {
             Remove-Item $script:LogFile -Force
@@ -133,15 +193,27 @@ function Show-Balloon([string]$title, [string]$text) {
 
 # ---------- 时间格式 ----------
 # "154.2" / "2:34" / "1:02:03.5" -> 秒
+# 非法值返回 0 而不是抛异常：手滑写个 op_end = 2:1x 不该让整个守护停摆
 function Get-TimeSeconds([string]$v) {
     if ([string]::IsNullOrWhiteSpace($v)) { return 0 }
     $v = $v.Trim()
-    if ($v -match ':') {
-        $sec = 0.0
-        foreach ($x in ($v -split ':')) { $sec = $sec * 60 + [double]$x }
-        return $sec
+    try {
+        if ($v -match ':') {
+            $sec = 0.0
+            foreach ($x in ($v -split ':')) { $sec = $sec * 60 + [double]$x }
+            return $sec
+        }
+        return [double]$v
+    } catch {
+        Write-Log ('bad-time-value: "' + $v + '" -> 0')
+        return 0
     }
-    return [double]$v
+}
+
+# 自然播放越过边界：相邻两次采样都在前进、步长正常、prev 在边界前、cur 在边界后。
+# 手动拖进度条 / 断点续播（prev < 0）都不满足，所以不会误触。
+function Test-NaturalCrossing([long]$prev, [long]$cur, [long]$edge) {
+    return ($prev -ge 0 -and $prev -lt $edge -and $cur -ge $edge -and ($cur - $prev) -lt 3000)
 }
 
 function Format-Sec([double]$s) {
@@ -172,7 +244,8 @@ function Resolve-IniPath([string]$p) {
 
 # chromaprint raw -> uint32[]（小端）
 function Read-FpFile([string]$path) {
-    if (-not (Test-Path $path)) { return $null }
+    # -LiteralPath：番剧文件名/目录名里的 [ ] 会被 Test-Path 当通配符
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
     $bytes = [IO.File]::ReadAllBytes($path)
     if ($bytes.Length -lt 16) { return $null }
     $n = [int][math]::Floor($bytes.Length / 4)
@@ -201,6 +274,7 @@ function Get-FpOffset($ref, $cand) {
         if ($null -eq $lst) { continue }
         for ($k = 0; $k -lt $lst.Count; $k++) {
             $off = $lst[$k] - $i
+            if ($off -lt 0) { continue }   # 参考块不可能从文件起点之前开始
             if ($votes.ContainsKey($off)) { $votes[$off] = $votes[$off] + 1 } else { $votes[$off] = 1 }
         }
     }
@@ -213,41 +287,130 @@ function Get-FpOffset($ref, $cand) {
     return @{ offset = [int]$bestOff; votes = [int]$best; coverage = [double]$best / $ref.Length }
 }
 
-# 把文件前 seconds 秒转成 chromaprint raw，返回临时文件路径或 $null
-function New-FpOfFile([string]$file, [double]$seconds, [string]$outPath) {
+# 把文件前 seconds 秒转成 chromaprint raw（异步：不等待，返回 Process）
+# Start-Process -ArgumentList 是拼成一个命令行字符串，不会替参数加引号；
+# "D:\Anime\My Show\01.mkv" 会被拆成两个参数，指纹功能对带空格的路径直接失效。
+function ConvertTo-ArgString([string[]]$a) {
+    $out = @()
+    foreach ($x in $a) {
+        if ($null -eq $x) { continue }
+        $s = [string]$x
+        if ($s -match '[\s"]') { $out += ('"' + ($s -replace '"', '\"') + '"') } else { $out += $s }
+    }
+    return ($out -join ' ')
+}
+
+function Start-FpDecode([string]$file, [double]$seconds, [string]$outPath) {
     $ff = Get-FfmpegPath
     if (-not $ff) { return $null }
     $a = @('-hide_banner', '-loglevel', 'error', '-nostdin', '-t', ('{0:0.###}' -f $seconds),
         '-i', $file, '-map', '0:a:0', '-ac', '1', '-ar', '11025',
         '-f', 'chromaprint', '-fp_format', 'raw', $outPath, '-y')
-    $p = Start-Process -FilePath $ff -ArgumentList $a -Wait -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
-    if (-not $p -or $p.ExitCode -ne 0 -or -not (Test-Path $outPath)) { return $null }
-    return $outPath
+    try {
+        return (Start-Process -FilePath $ff -ArgumentList (ConvertTo-ArgString $a) -PassThru -WindowStyle Hidden -ErrorAction Stop)
+    } catch { return $null }
 }
 
-# 在 file 的前 searchSec 秒里找参考指纹，返回 @{ start; len; coverage }（秒）或 $null
-function Find-OpInFile([string]$file, [string]$fpPath, [double]$searchSec, [double]$refLen) {
-    $ref = Read-FpFile $fpPath
-    if ($null -eq $ref) { return $null }
-    if ($searchSec -le 0) { $searchSec = 480 }
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('potskip-fp-' + [guid]::NewGuid().ToString('N') + '.bin')
-    try {
-        if (-not (New-FpOfFile $file $searchSec $tmp)) { return $null }
-        $cand = Read-FpFile $tmp
-        $r = Get-FpOffset $ref $cand
-        if ($null -eq $r) { return $null }
-        $len = $refLen
-        if ($len -le 0) { $len = $ref.Length * $script:FpHop }
-        return @{ start = [double]$r.offset * $script:FpHop; len = $len; coverage = $r.coverage }
-    } finally {
-        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+# 一次指纹搜索（异步）。job = @{ proc; out; ref; refLen; window; max; deadline; done; result }
+# 两段式：先解前 $script:FpStage1 秒（绝大多数剧的 OP 都在前 2.5 分钟内），没命中再解到 op_search。
+$script:FpStage1 = 150
+$script:FpMinCoverage = 0.30   # 低于这个投票覆盖率宁可退回固定时间，也不跳到错位置
+$script:FpCache = @{}          # path|size|mtime -> @{start;len;coverage}：同一集只解一次
+
+function New-FpTempPath {
+    return (Join-Path ([IO.Path]::GetTempPath()) ('potskip-fp-' + [guid]::NewGuid().ToString('N') + '.bin'))
+}
+
+function Start-FpSearch([string]$file, $rule) {
+    $ref = Read-FpFile (Resolve-IniPath $rule.op_fp)
+    if ($null -eq $ref) {
+        Write-Log ('op-detect: fingerprint missing/unreadable: ' + $rule.op_fp)
+        return $null
     }
+    $refLen = 0
+    if ($rule.op_end -gt $rule.op_start) { $refLen = $rule.op_end - $rule.op_start }
+    # 指纹文件才是"参考块有多长"的真值：ini 里的 op_end 后来被改过也不能跳过界
+    $refDur = $ref.Length * $script:FpHop
+    if ($refLen -le 0 -or $refLen -gt $refDur) { $refLen = $refDur }
+    $max = $rule.op_search
+    if ($max -le 0) { $max = 480 }
+    $key = $null
+    try {
+        $fi = Get-Item -LiteralPath $file
+        # 指纹文件本身也要进 key：重跑 learn-fp 后路径不变，但参考块变了
+        $fpFi = Get-Item -LiteralPath (Resolve-IniPath $rule.op_fp) -ErrorAction SilentlyContinue
+        $fpId = ''
+        if ($fpFi) { $fpId = ('{0}|{1}' -f $fpFi.Length, $fpFi.LastWriteTimeUtc.Ticks) }
+        $key = ('{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $file, $fi.Length, $fi.LastWriteTimeUtc.Ticks, $rule.op_fp, $rule.op_start, $rule.op_end, $rule.op_search, $fpId)
+    } catch {}
+    if ($key -and $script:FpCache.ContainsKey($key)) {
+        return @{ file = $file; key = $key; proc = $null; out = ''; ref = $ref; refLen = $refLen; window = 0;
+            max = 0; deadline = [datetime]::MaxValue; done = $true; result = $script:FpCache[$key] }
+    }
+    $window = [math]::Min($script:FpStage1, $max)
+    $out = New-FpTempPath
+    $p = Start-FpDecode $file $window $out
+    if (-not $p) {
+        Remove-Item $out -Force -ErrorAction SilentlyContinue
+        Write-Log 'op-detect: ffmpeg unavailable, fall back to fixed times'
+        return $null
+    }
+    return @{ file = $file; key = $key; proc = $p; out = $out; ref = $ref; refLen = $refLen; window = $window;
+        max = $max; deadline = [datetime]::Now.AddSeconds(20); done = $false; result = $null }
+}
+
+# 每次 tick 调一次：进程没结束就返回，结束了就投票出结果（必要时扩大到第二段）
+function Complete-FpSearch($job) {
+    if ($null -eq $job -or $job.done) { return $job }
+    if (-not $job.proc.HasExited) {
+        if ([datetime]::Now -gt $job.deadline) {
+            try { $job.proc.Kill() } catch {}
+            Remove-Item $job.out -Force -ErrorAction SilentlyContinue
+            $job.done = $true
+            Write-Log 'op-detect: ffmpeg timeout, fall back to fixed times'
+        }
+        return $job
+    }
+    $cand = $null
+    $decoded = $false
+    if ($job.proc.ExitCode -eq 0) { $cand = Read-FpFile $job.out; $decoded = $true }
+    Remove-Item $job.out -Force -ErrorAction SilentlyContinue
+    if ($null -ne $cand) {
+        $r = Get-FpOffset $job.ref $cand
+        if ($r -and $r.coverage -ge $script:FpMinCoverage) {
+            $job.done = $true
+            $job.result = @{ start = [double]$r.offset * $script:FpHop; len = $job.refLen; coverage = $r.coverage }
+            if ($job.key) {
+                if ($script:FpCache.Count -ge 200) { $script:FpCache.Clear() }
+                $script:FpCache[$job.key] = $job.result
+            }
+            return $job
+        }
+    }
+    # 只有"解出来了但没命中"才值得扩大窗口；解码失败重试更大一段只是白等
+    if ($decoded -and $job.window -lt $job.max) {
+        $job.window = $job.max
+        $job.out = New-FpTempPath
+        $job.deadline = [datetime]::Now.AddSeconds(20)
+        $p = Start-FpDecode $job.file $job.window $job.out
+        if ($p) { $job.proc = $p; return $job }
+        Remove-Item $job.out -Force -ErrorAction SilentlyContinue
+    }
+    $job.done = $true
+    return $job
+}
+
+function Stop-FpSearch($job) {
+    if ($null -eq $job) { return }
+    if ($job.proc) { try { if (-not $job.proc.HasExited) { $job.proc.Kill() } } catch {} }
+    if ($job.out) { Remove-Item $job.out -Force -ErrorAction SilentlyContinue }
+    $job.done = $true
 }
 
 # ---------- INI 读写 ----------
 function Read-IniFile([string]$path) {
     $ini = @{}
-    if (-not (Test-Path $path)) { return $ini }
+    if (-not (Test-Path -LiteralPath $path)) { return $ini }
     $sec = ''
     foreach ($line in [IO.File]::ReadAllLines($path)) {
         $t = $line.Trim()
@@ -259,7 +422,10 @@ function Read-IniFile([string]$path) {
         }
         $i = $t.IndexOf('=')
         if ($i -gt 0 -and $sec -ne '') {
-            $ini[$sec][$t.Substring(0, $i).Trim().ToLower()] = $t.Substring($i + 1).Trim()
+            # 行内注释：README 的快速开始就是 op_end = 2:15  ; 片头时间，
+            # 不去掉的话值里混进注释，解析失败等于这条规则不存在
+            $v = ($t.Substring($i + 1) -replace '\s;.*$', '')
+            $ini[$sec][$t.Substring(0, $i).Trim().ToLower()] = $v.Trim()
         }
     }
     return $ini
@@ -268,7 +434,7 @@ function Read-IniFile([string]$path) {
 # 原地更新某一节某键（保留注释），节不存在则追加
 function Save-IniValue([string]$path, [string]$section, [string]$key, [string]$value) {
     $lines = @()
-    if (Test-Path $path) { $lines = [IO.File]::ReadAllLines($path) } else { $lines = @('[global]') }
+    if (Test-Path -LiteralPath $path) { $lines = [IO.File]::ReadAllLines($path) } else { $lines = @('[global]') }
     $cur = ''
     $secStart = -1
     $keyLine = -1
@@ -286,15 +452,18 @@ function Save-IniValue([string]$path, [string]$section, [string]$key, [string]$v
     if ($keyLine -ge 0) {
         $lines[$keyLine] = ('{0} = {1}' -f $key, $value)
     } elseif ($secStart -ge 0) {
-        $out = $lines[0..$secStart]
-        $out += ('{0} = {1}' -f $key, $value)
-        $out += $lines[($secStart + 1)..($lines.Count - 1)]
-        $lines = $out
+        # 目标节是文件最后一节且后面没有任何行时，($secStart+1)..($Count-1) 是反向切片，
+        # 会把节头重复写一遍（旧实现）；空切片要显式处理
+        $tail = @()
+        if (($secStart + 1) -le ($lines.Count - 1)) { $tail = @($lines[($secStart + 1)..($lines.Count - 1)]) }
+        $lines = @($lines[0..$secStart]) + @(('{0} = {1}' -f $key, $value)) + $tail
     } else {
         $lines += ''
         $lines += ('[{0}]' -f $section)
         $lines += ('{0} = {1}' -f $key, $value)
     }
+    # 落盘前留一份上一版：skip.ini 是唯一的校准成果（丢过整目录一次），误写能拿回来
+    if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination ($path + '.bak') -Force -ErrorAction SilentlyContinue }
     [IO.File]::WriteAllLines($path, $lines, (New-Object System.Text.UTF8Encoding($true)))
 }
 
@@ -329,7 +498,10 @@ function Get-Rules {
         if ($sec.Contains('\')) {
             $parent = $sec.Split('\')[0]
             $ep = $sec.Substring($sec.IndexOf('\') + 1)
-            $eprules += @{ section = $parent; ep = $ep; op_start = $os; op_end = $op; ed_start = $es; ed_end = $ee; apply_from = $af; op_fp = $ofp; ed_from_end = $efe; op_search = $osrch }
+            # 单集段没写 apply_from 时用 -1 表示"继承剧段"，别被全局默认值顶掉
+            $epAf = -1
+            if ($s['apply_from']) { $epAf = [int](Get-TimeSeconds $s['apply_from']) }
+            $eprules += @{ section = $parent; ep = $ep; op_start = $os; op_end = $op; ed_start = $es; ed_end = $ee; apply_from = $epAf; op_fp = $ofp; ed_from_end = $efe; op_search = $osrch }
         } else {
             $rules += @{ section = $sec; op_start = $os; op_end = $op; ed_start = $es; ed_end = $ee; apply_from = $af; op_fp = $ofp; ed_from_end = $efe; op_search = $osrch }
         }
@@ -351,16 +523,23 @@ function Match-Rules([string]$path) {
         $epBest = $null
         $ebl = -1
         foreach ($e in $script:EpRules) {
-            if ($e.section.ToLower() -eq $best.section.ToLower() -and $fn.Contains($e.ep.ToLower()) -and $e.ep.Length -gt $ebl) {
-                $epBest = $e; $ebl = $e.ep.Length
+            if ($e.section.ToLower() -ne $best.section.ToLower()) { continue }
+            # [Show\03] 只匹配独立的 03：S01E03 命中，S01E103 / 2030 不命中
+            # （旧实现是 .Contains("03")，103、2030 都会套用第 3 集的覆盖）
+            $hit = $false
+            if ($e.ep -match '^\d+$') {
+                $hit = ($fn -match ('(?<!\d)0*' + [int]$e.ep + '(?!\d)'))
+            } else {
+                $hit = $fn.Contains($e.ep.ToLower())
             }
+            if ($hit -and $e.ep.Length -gt $ebl) { $epBest = $e; $ebl = $e.ep.Length }
         }
         if ($epBest) {
             $m = @{ section = $best.section; op_start = $best.op_start; op_end = $best.op_end; ed_start = $best.ed_start; ed_end = $best.ed_end; apply_from = $best.apply_from; op_fp = $best.op_fp; ed_from_end = $best.ed_from_end; op_search = $best.op_search }
             foreach ($k in @('op_start', 'op_end', 'ed_start', 'ed_end')) { if ($epBest[$k] -gt 0) { $m[$k] = $epBest[$k] } }
             if ($epBest.op_fp) { $m.op_fp = $epBest.op_fp }
             if ($epBest.ed_from_end -gt 0) { $m.ed_from_end = $epBest.ed_from_end }
-            if ($epBest.apply_from -gt 0) { $m.apply_from = $epBest.apply_from }
+            if ($epBest.apply_from -ge 0) { $m.apply_from = $epBest.apply_from }
             return $m
         }
     }
@@ -400,9 +579,16 @@ function Get-EpisodeNo([string]$path) {
     # EP07 / E07 / Ep.05（不粘在别的字母上）
     $m = [regex]::Match($base, '(?i)(?:^|[^A-Za-z])E(?:P)?[\s._-]*(\d{1,4})(?!\d)')
     if ($m.Success) { return [int]$m.Groups[1].Value }
-    # 裸数字：02.mkv / 01-02.mkv —— 取第一个，避免 1080p 之类被当成集数
-    $m = [regex]::Match($base, '(?<!\d)(\d{1,4})(?!\d)')
-    if ($m.Success) { return [int]$m.Groups[1].Value }
+    # 裸数字：02.mkv / 01-02.mkv —— 跳过分辨率/编码标记，避免 1080p、x264、4K 被当成集数
+    foreach ($m in [regex]::Matches($base, '(?<!\d)(\d{1,4})(?!\d)')) {
+        $v = [int]$m.Groups[1].Value
+        $after = $base.Substring($m.Index + $m.Length)
+        $before = $base.Substring(0, $m.Index)
+        if ($after -match '^(?i)[pik]') { continue }
+        if ($before -match '(?i)[xh]$') { continue }
+        if ($v -in 480, 576, 720, 1080, 2160, 4320) { continue }
+        return $v
+    }
     return 0
 }
 
@@ -464,12 +650,23 @@ function Get-HotkeySpecs([hashtable]$ini) {
 
 # ---------- 状态 ----------
 $script:Pot = [IntPtr]::Zero
+$script:PotMiss = 0
+$script:UipiWarned = $false
+$script:LastTotal = 0
 $script:St = $null
 $script:LastPath = $null
 $script:LastCurMs = -1L
 $script:LastIniWrite = [datetime]::MinValue
 $script:tickBusy = $false
-Get-Rules
+$script:Rules = @()
+$script:EpRules = @()
+try { Get-Rules } catch { Write-Log ('ini-load-failed: ' + $_.Exception.Message) }
+
+# 播放器可能的进程名。64 位完整版的进程是 PotPlayer64.exe（不是 PotPlayer.exe），
+# 漏掉它的话，用完整版启动的用户守护永远 attach 不上，且没有任何报错。
+function Get-PlayerProcessNames {
+    return @('PotPlayer64', 'PotPlayer', 'PotPlayerMini64', 'PotPlayerMini')
+}
 
 # Library-only mode for tests: functions are defined, no process/tray/hotkey work.
 if ($TestLib) { return }
@@ -519,8 +716,10 @@ $menu.Items.Add('-') | Out-Null
 [void]$menu.Items.Add('退出', $null, { param($s, $e) [System.Windows.Forms.Application]::Exit() })
 $script:Icon.ContextMenuStrip = $menu
 
+$script:HkFailed = @()
 foreach ($hk in $script:Hotkeys) {
     if (-not [SkipForm]::RegisterHotKey($form.Handle, $hk.id, $hk.mods, $hk.vk)) {
+        $script:HkFailed += ('{0} ({1})' -f $hk.spec, $hk.action)
         Write-Log ('hotkey-register-failed: {0} ({1}) - key may be taken by another app, change [hotkeys] in skip.ini' -f $hk.spec, $hk.action)
     }
 }
@@ -528,6 +727,25 @@ foreach ($hk in $script:Hotkeys) {
 if ($WriteHwndFile) {
     $hf = Join-Path (Split-Path -Parent $script:IniPath) 'hwnd.txt'
     [IO.File]::WriteAllText($hf, ('hwnd=0x{0:X}' -f $form.Handle.ToInt64()))
+}
+
+# 写入一次校准值并回报。写不进去（只读 ini、被占用）必须说出来，不能假装成功；
+# 写进去的节名如果根本匹配不到当前文件，也要提醒。
+function Save-Capture([string]$sec, [string]$key, [string]$label, [double]$val) {
+    try {
+        Save-IniValue $script:IniPath $sec $key ('{0:0.0}' -f $val)
+        Get-Rules
+    } catch {
+        Write-Log ('capture-write-failed: ' + $_.Exception.Message)
+        Show-Balloon '写入失败' ('skip.ini 写不进去：' + $_.Exception.Message)
+        return $false
+    }
+    $note = ''
+    $chk = Match-Rules $script:LastPath
+    if (-not $chk -or $chk.section -ine $sec) { $note = '（注意：这个节名匹配不到当前文件，检查 [paths] root）' }
+    Show-Balloon '已记录' ('[{0}] {1} = {2}{3}' -f $sec, $label, (Format-Sec $val), $note)
+    Write-Log ('capture: [{0}] {1} = {2}s  <- {3}' -f $sec, $key, $val, [IO.Path]::GetFileName($script:LastPath))
+    return $true
 }
 
 $form.add_Hotkey({
@@ -553,17 +771,11 @@ $form.add_Hotkey({
                 return
             }
             $val = [math]::Round(($total - $cur) / 100.0) / 10.0
-            Save-IniValue $script:IniPath $sec 'ed_from_end' ('{0:0.0}' -f $val)
-            Get-Rules
-            Show-Balloon '已记录' ('[{0}] 片尾(从结尾算) = {1}' -f $sec, (Format-Sec $val))
-            Write-Log ('capture: [{0}] ed_from_end = {1}s  <- {2}' -f $sec, $val, [IO.Path]::GetFileName($path))
+            [void](Save-Capture $sec 'ed_from_end' '片尾(从结尾算)' $val)
             return
         }
         $val = [math]::Round($cur / 100.0) / 10.0
-        Save-IniValue $script:IniPath $sec $key ('{0:0.0}' -f $val)
-        Get-Rules
-        Show-Balloon '已记录' ('[{0}] {1} = {2}' -f $sec, $key, (Format-Sec $val))
-        Write-Log ('capture: [{0}] {1} = {2}s  <- {3}' -f $sec, $key, $val, [IO.Path]::GetFileName($path))
+        [void](Save-Capture $sec $key $key $val)
     } catch { Write-Log ('hotkey-error: ' + $_.Exception.Message) }
 })
 
@@ -579,19 +791,32 @@ $timer.add_Tick({
         if ($Heartbeat) { Write-Log ('hb0: Pot={0} ini={1} busy={2}' -f $script:Pot, $script:IniPath, $script:tickBusy) }
         # 找 PotPlayer
         if ($script:Pot -eq [IntPtr]::Zero) {
-            $p = Get-Process -Name 'PotPlayerMini64', 'PotPlayerMini', 'PotPlayer' -ErrorAction SilentlyContinue |
-                Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-            if ($Heartbeat) { Write-Log ('hb-find: ' + $(if ($p) { 'pid=' + $p.Id + ' hwnd=' + $p.MainWindowHandle } else { 'NULL' })) }
-            if ($p) { $script:Pot = $p.MainWindowHandle } else { return }
+            $h = [IntPtr]::Zero
+            foreach ($proc in (Get-Process -Name (Get-PlayerProcessNames) -ErrorAction SilentlyContinue)) {
+                $c = $proc.MainWindowHandle
+                if ($c -eq 0) { $c = [PotApi]::FindWindowForPid($proc.Id) }   # 隐藏到托盘时 MainWindowHandle 是 0
+                if ($c -ne 0) { $h = $c; break }
+            }
+            if ($Heartbeat) { Write-Log ('hb-find: ' + $(if ($h -ne [IntPtr]::Zero) { 'hwnd=' + $h } else { 'NULL' })) }
+            if ($h -ne [IntPtr]::Zero) {
+                $script:Pot = $h
+                $script:PotMiss = 0
+                if ($timer.Interval -ne 400) { $timer.Interval = 400 }
+            } else {
+                # 播放器没开时别 2.5 次/秒做进程快照，退到 2s 一探
+                if ($timer.Interval -ne 2000) { $timer.Interval = 2000 }
+                return
+            }
         }
 
         # ini 外部修改 → 重载
         $iniWT = $null
-        if (Test-Path $script:IniPath) { $iniWT = (Get-Item $script:IniPath).LastWriteTimeUtc }
+        if (Test-Path -LiteralPath $script:IniPath) { $iniWT = (Get-Item -LiteralPath $script:IniPath).LastWriteTimeUtc }
         if ($iniWT -ne $script:LastIniWrite) {
             $script:LastIniWrite = $iniWT
             $wasEnabled = $script:GlobalEnabled
-            Get-Rules
+            # 改坏一个值（比如 op_end = 2:1x）不该让守护静默停摆：保留上一份规则
+            try { Get-Rules } catch { Write-Log ('ini-reload-failed: ' + $_.Exception.Message) }
             if ($wasEnabled -ne $script:GlobalEnabled) {
                 $txt = '已暂停'
                 if ($script:GlobalEnabled) { $txt = '已启用' }
@@ -602,26 +827,52 @@ $timer.add_Tick({
         # 查询进度
         $total = [PotApi]::Query($script:Pot, 0x5002)
         if ($Heartbeat) { Write-Log ('hb: pot=0x{0:X} total={1}' -f $script:Pot.ToInt64(), $total) }
-        if ($total -lt 0) { $script:Pot = [IntPtr]::Zero; return }   # 窗口失效，下轮重找
-        if ($total -le 0) { return }                                  # 未加载媒体
+        if ($total -lt 0) {
+            if ($total -eq -3) {
+                # PotPlayer 以管理员身份运行：UIPI 让普通权限的守护永远读不到进度，说清楚一次
+                if (-not $script:UipiWarned) {
+                    $script:UipiWarned = $true
+                    Write-Log 'pot-elevated: PotPlayer runs as administrator, the daemon cannot read it (run both at the same level)'
+                    Show-Balloon 'PotPlayer 跳过守护' 'PotPlayer 以管理员身份运行，守护读不到播放进度。请以同样的权限启动守护，或让 PotPlayer 用普通权限运行。'
+                }
+                return
+            }
+            # 300ms 超时也会发生在播放器"忙"的时候（解码卡顿），连续 3 次才认定窗口失效
+            $script:PotMiss++
+            if ($script:PotMiss -ge 3) {
+                $script:Pot = [IntPtr]::Zero
+                $script:PotMiss = 0
+                if ($script:St) { if ($script:St.fp) { Stop-FpSearch $script:St.fp }; $script:St = $null }
+                if ($timer.Interval -ne 2000) { $timer.Interval = 2000 }
+            }
+            return
+        }
+        $script:PotMiss = 0
+        if ($total -le 0) {
+            # 媒体卸载（关掉文件/换集空档）：丢掉上一集的状态，否则重开同一集会带着 edDone/opStartDone 不动手
+            if ($script:St) { if ($script:St.fp) { Stop-FpSearch $script:St.fp }; $script:St = $null }
+            return
+        }
         $cur = [PotApi]::Query($script:Pot, 0x5004)
         if ($cur -lt 0) { return }
         $script:LastCurMs = $cur
 
-        # 当前文件路径
-        $form.RequestFileName($script:Pot)
-        $deadline = [datetime]::Now.AddMilliseconds(500)
-        while ($null -eq $form.FileNameReply -and [datetime]::Now -lt $deadline) {
-            [System.Windows.Forms.Application]::DoEvents()
-            Start-Sleep -Milliseconds 20
-        }
+        # 当前文件路径：POT_GET_PLAYFILE_NAME 的回复走 WM_COPYDATA，由消息泵送达。
+        # 这里只读上一 tick 请求到的结果、再发下一次请求，绝不在 tick 里阻塞等回复。
         $fname = $form.FileNameReply
+        if (-not $fname) {
+            # 还没回复：沿用上一 tick 的路径，但片长变了说明换集了，宁可等一 tick 也不用旧路径
+            if ($script:LastTotal -le 0 -or $total -eq $script:LastTotal) { $fname = $script:LastPath }
+        }
+        $script:LastTotal = $total
+        $form.RequestFileName($script:Pot)
         if ($fname) { $script:LastPath = $fname }
         if ($Heartbeat) { Write-Log ('hb2: cur={0} fname={1}' -f $cur, $fname) }
         if (-not $fname) { return }
 
         if (-not $script:St -or $script:St.path -cne $fname) {
-            $script:St = @{ path = $fname; opPending = $true; lastOpTry = [datetime]::MinValue; openedAt = [datetime]::Now; edDone = $false; opStartDone = $false; prevCur = -1L; opDet = $null; opDetTried = $false }
+            if ($script:St -and $script:St.fp) { Stop-FpSearch $script:St.fp }
+            $script:St = @{ path = $fname; opPending = $true; lastOpTry = [datetime]::MinValue; openedAt = [datetime]::Now; edDone = $false; opStartDone = $false; prevCur = -1L; opDet = $null; opDetTried = $false; fp = $null; fpReported = $false; epGateLogged = $false }
             Write-Log ('now-playing: ' + $fname)
         }
 
@@ -631,22 +882,48 @@ $timer.add_Tick({
         if (-not $rule) { $script:St.prevCur = $cur; return }
 
         $ep = Get-EpisodeNo $fname
-        if ($rule.apply_from -gt 1 -and ($ep -eq 0 -or $ep -lt $rule.apply_from)) { $script:St.prevCur = $cur; return }
+        if ($rule.apply_from -gt 1 -and ($ep -eq 0 -or $ep -lt $rule.apply_from)) {
+            if ($ep -eq 0 -and -not $script:St.epGateLogged) {
+                $script:St.epGateLogged = $true
+                Write-Log ('apply_from gate: no episode number in "{0}" -> auto-skip off unless apply_from=1' -f [IO.Path]::GetFileName($fname))
+            }
+            $script:St.prevCur = $cur; return
+        }
 
-        # --- 片头 C：指纹定位（op_fp 存在时，自动适应冷开场长度） ---
+        # --- 片头 C：指纹定位（op_fp 存在时，自动适应冷开场长度；ffmpeg 异步解码，不阻塞轮询） ---
         if ($rule.op_fp -and -not $script:St.opDetTried) {
             $script:St.opDetTried = $true
-            $fpPath = Resolve-IniPath $rule.op_fp
-            $refLen = 0
-            if ($rule.op_end -gt $rule.op_start) { $refLen = $rule.op_end - $rule.op_start }
-            $det = Find-OpInFile $fname $fpPath $rule.op_search $refLen
-            if ($det) {
-                $script:St.opDet = $det
-                Write-Log ('op-detect: start={0} len={1} cov={2:P0} ({3})' -f (Format-Sec $det.start), (Format-Sec $det.len), $det.coverage, [IO.Path]::GetFileName($fname))
-            } else {
+            $script:St.fp = Start-FpSearch $fname $rule
+            if ($null -eq $script:St.fp) {
                 Write-Log ('op-detect: no match, fall back to fixed times ({0})' -f [IO.Path]::GetFileName($fname))
             }
         }
+        if ($script:St.fp -and -not $script:St.fp.done) {
+            Complete-FpSearch $script:St.fp | Out-Null
+        }
+        if ($script:St.fp -and $script:St.fp.done -and -not $script:St.fpReported) {
+            $script:St.fpReported = $true
+            if ($script:St.fp.result) {
+                $script:St.opDet = $script:St.fp.result
+                Write-Log ('op-detect: start={0} len={1} cov={2:P0} ({3})' -f (Format-Sec $script:St.opDet.start), (Format-Sec $script:St.opDet.len), $script:St.opDet.coverage, [IO.Path]::GetFileName($fname))
+            } else {
+                Write-Log ('op-detect: no match, fall back to fixed times ({0})' -f [IO.Path]::GetFileName($fname))
+                # 解码期间可能已经自然越过 op_start，模式 B 不会再看到那次越界；
+                # 人已经在 OP 里就直接补跳，兑现"指纹没找到就退回固定时间"的承诺
+                $osMs = [long]($rule.op_start * 1000)
+                $oeMs = [long]($rule.op_end * 1000)
+                if ($rule.op_start -gt 0 -and $rule.op_end -gt $rule.op_start -and -not $script:St.opStartDone -and
+                    $cur -ge $osMs -and $cur -lt ($oeMs - 800)) {
+                    if ([PotApi]::Seek($script:Pot, $oeMs)) {
+                        Write-Log ('skip-op-late: {0} -> {1} ({2})' -f (Format-Sec ($cur / 1000)), (Format-Sec ($oeMs / 1000)), [IO.Path]::GetFileName($fname))
+                    }
+                    $script:St.opStartDone = $true
+                    $cur = $oeMs
+                }
+            }
+        }
+        # 指纹还在解的时候先别用固定时间兜底，否则会抢在检测结果前面跳错
+        $fpPending = ($script:St.fp -and -not $script:St.fp.done)
         if ($script:St.opDet -and -not $script:St.opStartDone) {
             $oss = [long]($script:St.opDet.start * 1000)
             $oee = [long](($script:St.opDet.start + $script:St.opDet.len) * 1000)
@@ -659,12 +936,13 @@ $timer.add_Tick({
                 $script:St.opStartDone = $true
                 $cur = $oee
             } else {
+                Write-Log ('op-detect late: window {0}-{1}, now {2} -> skip forfeited ({3})' -f (Format-Sec ($oss / 1000)), (Format-Sec ($oee / 1000)), (Format-Sec ($cur / 1000)), [IO.Path]::GetFileName($fname))
                 $script:St.opStartDone = $true
             }
         }
 
         # --- 片头 A：无 op_start 时，换集后若还没播到 op_end，跳过去（含冷开+OP） ---
-        if (-not $script:St.opDet -and $rule.op_start -le 0 -and $rule.op_end -gt 0 -and $script:St.opPending) {
+        if (-not $script:St.opDet -and -not $fpPending -and $rule.op_start -le 0 -and $rule.op_end -gt 0 -and $script:St.opPending) {
             $opMs = [long]($rule.op_end * 1000)
             $now = [datetime]::Now
             if ($cur -gt ($opMs + 2000)) {
@@ -683,9 +961,9 @@ $timer.add_Tick({
         }
 
         # --- 片头 B：有 op_start 时，冷开正常播，自然播放越过 op_start 才跳到 op_end（只跳 OP，保留冷开） ---
-        if (-not $script:St.opDet -and $rule.op_start -gt 0 -and $rule.op_end -gt $rule.op_start -and -not $script:St.opStartDone) {
+        if (-not $script:St.opDet -and -not $fpPending -and $rule.op_start -gt 0 -and $rule.op_end -gt $rule.op_start -and -not $script:St.opStartDone) {
             $oss = [long]($rule.op_start * 1000)
-            if ($script:St.prevCur -ge 0 -and $script:St.prevCur -lt $oss -and $cur -ge $oss -and ($cur - $script:St.prevCur) -lt 3000) {
+            if (Test-NaturalCrossing $script:St.prevCur $cur $oss) {
                 $script:St.opStartDone = $true
                 $target = [long]($rule.op_end * 1000)
                 if ($cur -lt ($target - 800)) {
@@ -700,7 +978,7 @@ $timer.add_Tick({
         # --- 片尾：自然播放越过 ed_start 才触发（手动拖动/续播不误触） ---
         if ($rule.ed_start -gt 0 -and -not $script:St.edDone) {
             $eds = [long]($rule.ed_start * 1000)
-            if ($script:St.prevCur -ge 0 -and $script:St.prevCur -lt $eds -and $cur -ge $eds -and ($cur - $script:St.prevCur) -lt 3000) {
+            if (Test-NaturalCrossing $script:St.prevCur $cur $eds) {
                 $script:St.edDone = $true
                 if ($rule.ed_end -gt $rule.ed_start) {
                     $target = [long][math]::Min($rule.ed_end * 1000, $total - 600)
@@ -719,7 +997,9 @@ $timer.add_Tick({
         # --- 片尾 B：ed_from_end —— 剩余时间到 N 秒就跳走，适应"结尾有时多一段"，与片长/彩蛋无关 ---
         if ($rule.ed_from_end -gt 0 -and -not $script:St.edDone) {
             $remain = $total - $cur
-            if ($remain -le ($rule.ed_from_end * 1000) -and $remain -gt 1200) {
+            # 同样只认自然播放越进片尾：暂停在结尾附近、手动拖进片尾、续播落在片尾都不触发
+            $edge = [long]($total - $rule.ed_from_end * 1000)
+            if ($remain -gt 1200 -and (Test-NaturalCrossing $script:St.prevCur $cur $edge)) {
                 if ($rule.ed_end -gt 0) {
                     $target = [long][math]::Min($rule.ed_end * 1000, $total - 600)
                 } else {
@@ -734,6 +1014,7 @@ $timer.add_Tick({
         }
 
         $script:St.prevCur = $cur
+        $script:LastCurMs = $cur   # 自动跳之后校准热键不该拿到跳之前的位置
     } catch {
         Write-Log ('tick-error: ' + $_.Exception.Message)
     } finally {
@@ -746,6 +1027,10 @@ Write-Log ('daemon-start: ini=' + $script:IniPath)
 if ($script:GlobalEnabled) { $tip = '已启用' } else { $tip = '已暂停' }
 $script:Icon.Text = ('PotPlayer 跳过守护 · {0}' -f $tip)
 Show-Balloon 'PotPlayer 跳过守护' ('已启动（{0}）。校准热键：{1} 片头 / {2} 片尾。' -f $tip, $script:HotkeyByAction['op_end'].spec, $script:HotkeyByAction['ed_start'].spec)
+# 热键注册失败只写日志等于没提示（被别的程序占用时用户完全无感）
+if ($script:HkFailed.Count -gt 0) {
+    Show-Balloon 'PotPlayer 跳过守护' ('热键被占用，注册失败：{0}。改 skip.ini 的 [hotkeys] 后重启。' -f ($script:HkFailed -join '、'))
+}
 
 # 无主窗体消息泵（message-only 窗体不能作 Run(form) 的主窗体，会立即返回）
 Write-Log 'pre-run'
@@ -753,7 +1038,8 @@ $script:Ctx = New-Object System.Windows.Forms.ApplicationContext
 [System.Windows.Forms.Application]::Run($script:Ctx)
 
 # ---------- 清理 ----------
-foreach ($hk in $hotkeys) { [void][SkipForm]::UnregisterHotKey($form.Handle, $hk.id) }
+foreach ($hk in $script:Hotkeys) { [void][SkipForm]::UnregisterHotKey($form.Handle, $hk.id) }
+if ($script:St -and $script:St.fp) { Stop-FpSearch $script:St.fp }
 $script:Icon.Visible = $false
 $script:Icon.Dispose()
 $script:Mutex.ReleaseMutex()
