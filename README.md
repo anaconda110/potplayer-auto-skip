@@ -20,23 +20,35 @@ PotPlayer 自带的「跳略播放」只能按全局固定秒数跳，每换一�
 
 ## 安装
 
+用**管理员身份**打开 PowerShell（装到 Program Files 需要提权）：
+
 ```powershell
 git clone https://github.com/anaconda110/potplayer-auto-skip.git
 cd potplayer-auto-skip\src
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-默认安装到 `%LOCALAPPDATA%\PotSkip` 并写入开机自启（启动文件夹快捷方式）。可选参数：
+装完是两块：
+
+| 位置 | 内容 |
+|---|---|
+| `C:\Program Files\PotSkip` | 守护脚本、`learn-fp.ps1`、隐藏启动器 |
+| `%LOCALAPPDATA%\PotSkip` | `skip.ini`（你的校准）、`log.txt`、`fp\`（指纹） |
+
+守护以普通权限运行，所以配置必须放在可写目录——Program Files 对普通进程只读，配置放那里热键校准会写不进去。
+
+可选参数：
 
 ```powershell
-.\install.ps1 -Dir "D:\Tools\PotSkip"   # 自定义安装目录
-.\install.ps1 -NoAutostart              # 不自启
-.\install.ps1 -NoStart                  # 只安装不立即启动
+.\install.ps1 -Dir "D:\Tools\PotSkip"          # 自定义代码目录（可写目录就不需要管理员）
+.\install.ps1 -DataDir "D:\PotSkipData"        # 自定义数据目录
+.\install.ps1 -NoAutostart                     # 不自启
+.\install.ps1 -NoStart                         # 只安装不立即启动
 ```
 
 不想用 git 也可以直接 Download ZIP 解压后运行 `src\install.ps1`。
 
-卸载：`powershell -File .\uninstall.ps1`（加 `-DeleteFiles` 连文件一起删）。
+卸载（管理员 PowerShell）：`uninstall.ps1`。默认只停守护、删自启，代码和数据都保留；`-DeleteFiles` 删代码，`-DeleteData` 删配置（删前会自动备份到 `%TEMP%`）。
 
 ## 使用
 
@@ -58,7 +70,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 ## 配置参考（skip.ini）
 
-一部剧最少只要两行：
+文件在 `%LOCALAPPDATA%\PotSkip\skip.ini`。一部剧最少只要两行：
 
 ```ini
 [My Show]
@@ -68,6 +80,8 @@ ed_start = 22:10   ; 片尾时间：播到这里就跳过片尾，进下一集
 
 时间支持秒（`214.0`）或 `分:秒`（`3:34`）、`时:分:秒`。改完保存即时生效。
 
+热键每写入一次，上一版会留成同目录的 `skip.ini.bak`——校准结果只存在这一个文件里，手滑或误删都能拿回来。
+
 ### 高级选项（全部可选，默认不用管）
 
 - **保留冷开**（只跳 OP、片头前的剧情照常看）：加 `op_start`，冷开正常播、播到它才跳到 `op_end`
@@ -76,8 +90,10 @@ ed_start = 22:10   ; 片尾时间：播到这里就跳过片尾，进下一集
   ```
 - **片头位置每集不一样**（有的集有冷开场、有的没有、长度还变）：别用固定时间，改用**声音指纹**定位
   ```powershell
-  powershell -File tools\learn-fp.ps1 -File "D:\Anime\Show\S01E01.mkv" -OpStart 0 -OpEnd 1:42
+  cd "$env:ProgramFiles\PotSkip"      # 代码目录，learn-fp.ps1 在这
+  powershell -File .\learn-fp.ps1 -File "D:\Anime\Show\S01E01.mkv" -OpStart 0 -OpEnd 1:42
   ```
+  （源码仓里这个脚本在 `tools\learn-fp.ps1`；它会自己找到 `%LOCALAPPDATA%\PotSkip\skip.ini`。）
   它把这一集 `[op_start, op_end]` 切成 chromaprint 指纹，写进 `skip.ini` 同目录 `fp\<剧名>.op.fp`，并在该剧段里写 `op_fp = fp\<剧名>.op.fp`。之后每集开头守护用指纹在这一集里找 OP 的真实起点（默认在前 480 秒里找，`op_search` 可改），再跳到 OP 结束——冷开场多长都不影响；找不到就自动退回 `op_start`/`op_end` 的固定时间。需要 PATH 里有 `ffmpeg.exe`。
 - **片尾位置每集不一样**（结尾有时多一段预告/彩蛋、片长也不一样）：用 `ed_from_end`，按“离结尾还剩多少秒”触发
   ```ini
@@ -88,7 +104,7 @@ ed_start = 22:10   ; 片尾时间：播到这里就跳过片尾，进下一集
   ```ini
   ed_end = 23:20
   ```
-- **单集覆盖**：`[My Show\12]` 覆盖文件名含 `12` 的那一集（比如最终话 ED 特别长）
+- **单集覆盖**：`[My Show\12]` 覆盖文件名里集数为 `12` 的那一集（按真实集数匹配，`103` 不会套用 `03` 的覆盖）
 - **从第 N 集才启用**：`apply_from`（默认 `2`，第 1 集留给你校准；改 `1` = 第 1 集也跳）
 - **热键记录新剧时的剧名来源**：`paths.root`（取它下面第一级文件夹；留空用文件所在文件夹）
 - **自定义快捷键**：与其他程序冲突时，在 `[hotkeys]` 段改（改完重启守护）：
@@ -127,7 +143,7 @@ powershell -ExecutionPolicy Bypass -File tests\run-tests.ps1
 
 - **和 PotPlayer 自带的「跳略播放」冲突** → 请在 PotPlayer 里关闭跳略播放，否则会跳两次。
 - **怎么确认它在工作** → 托盘有盾牌图标；`log.txt` 记录每次跳过和校准；加 `-Heartbeat` 参数启动可输出轮询诊断。
-- **想暂时不跳** → `Ctrl+Alt+0`，或直接编辑 `skip.ini` 把 `enabled` 改 0。
+- **想暂时不跳** → `Ctrl+Alt+S`（托盘图标右键也有「暂停/恢复」），或直接编辑 `skip.ini` 把 `enabled` 改 0。
 - **跳过头/没跳干净** → 在正确位置重新按热键覆盖即可，立刻生效。
 
 ## License
