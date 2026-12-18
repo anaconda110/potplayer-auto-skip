@@ -12,6 +12,10 @@ function Assert([bool]$cond, [string]$msg) {
 
 . (Join-Path $repo 'src\pot-skip-daemon.ps1') -TestLib
 
+# ---- 代码与数据分离：默认配置在 %LOCALAPPDATA%\PotSkip ----
+Assert ($script:IniPath -eq (Join-Path (Join-Path $env:LOCALAPPDATA 'PotSkip') 'skip.ini')) 'default ini lives in the data dir'
+Assert ($script:LogFile -eq (Join-Path (Join-Path $env:LOCALAPPDATA 'PotSkip') 'log.txt')) 'default log lives in the data dir'
+
 # ---- time parsing ----
 Assert ((Get-TimeSeconds '154.2') -eq 154.2) 'Get-TimeSeconds plain seconds'
 Assert ((Get-TimeSeconds '2:34') -eq 154) 'Get-TimeSeconds mm:ss'
@@ -152,6 +156,125 @@ $resolved = Resolve-IniPath $fpRule.op_fp
 Assert ($resolved -eq (Join-Path $tmp 'fp\show fp.op.fp')) 'relative op_fp resolves against ini dir'
 $abs = 'C:\x\y.op.fp'
 Assert ((Resolve-IniPath $abs) -eq $abs) 'absolute op_fp kept'
+
+# ---- 非法时间值不再抛异常（一个手滑的键不该让守护停摆） ----
+Assert ((Get-TimeSeconds '2:1x') -eq 0) 'malformed time -> 0, no throw'
+Assert ((Get-TimeSeconds 'abc') -eq 0) 'non-numeric time -> 0, no throw'
+$badIni = Join-Path $tmp 'bad.ini'
+[IO.File]::WriteAllText($badIni, "[Show B]`r`nop_end = 2:1x`r`ned_start = 100`r`n", (New-Object System.Text.UTF8Encoding($true)))
+$script:IniPath = $badIni
+try { Get-Rules; Assert $true 'Get-Rules survives a malformed value' } catch { Assert $false ('Get-Rules survives a malformed value: ' + $_.Exception.Message) }
+$badRule = Match-Rules 'D:\Anime\Show B\01.mkv'
+Assert ($badRule.op_end -eq 0 -and $badRule.ed_start -eq 100) 'malformed key -> 0, sibling keys still parsed'
+
+# ---- 自然播放越界判定 ----
+Assert (Test-NaturalCrossing 1000 1400 1200) 'crossing: 1.0s -> 1.4s over 1.2s edge'
+Assert (-not (Test-NaturalCrossing -1 1400 1200)) 'crossing: resume (prev<0) never triggers'
+Assert (-not (Test-NaturalCrossing 1300 1400 1200)) 'crossing: already past the edge'
+Assert (-not (Test-NaturalCrossing 1000 5000 1200)) 'crossing: 4s jump is a seek, not playback'
+Assert (-not (Test-NaturalCrossing 1400 1000 1200)) 'crossing: backwards never triggers'
+
+# ---- 单集覆盖按集数边界匹配（不是子串） ----
+$script:IniPath = $fixture
+Get-Rules
+$r = Match-Rules 'D:\Anime\Show A\Show A - S01E103.mkv'
+Assert ($r.op_end -eq 160) 'E103 does not borrow the [Show A\03] override'
+$r = Match-Rules 'D:\Anime\Show A\Show A - S01E2030.mkv'
+Assert ($r.op_end -eq 160) 'E2030 does not borrow the [Show A\03] override'
+$r = Match-Rules 'D:\Anime\Show A\Show A - S01E03.mkv'
+Assert ($r.op_end -eq 180) 'E03 still gets the [Show A\03] override'
+
+# ---- Save-IniValue：节头是文件最后一行时不能重复写节头 ----
+$tailIni = Join-Path $tmp 'tail.ini'
+[IO.File]::WriteAllText($tailIni, "[global]`r`nenabled = 1`r`n`r`n[New Show]", (New-Object System.Text.UTF8Encoding($true)))
+Save-IniValue $tailIni 'New Show' 'op_end' '95'
+$tailLines = @([IO.File]::ReadAllLines($tailIni))
+$headerCount = @($tailLines | Where-Object { $_.Trim() -eq '[New Show]' }).Count
+Assert ($headerCount -eq 1) 'trailing empty section keeps a single header'
+Assert ((Get-TimeSeconds (Read-IniFile $tailIni)['New Show']['op_end']) -eq 95) 'trailing empty section gets the key'
+
+# ---- Save-IniValue 留一份上一版 ----
+Assert (Test-Path ($tailIni + '.bak')) 'Save-IniValue keeps a .bak of the previous version'
+
+# ---- ffmpeg 参数：带空格的路径必须加引号 ----
+$argLine = ConvertTo-ArgString @('-i', 'D:\Anime\My Show\01.mkv', '-t', '480')
+Assert ($argLine -eq '-i "D:\Anime\My Show\01.mkv" -t 480') 'args with spaces are quoted'
+Assert ((ConvertTo-ArgString @('-i', 'D:\plain\01.mkv')) -eq '-i D:\plain\01.mkv') 'args without spaces stay bare'
+
+# ---- 指纹文件缺失时不启动搜索 ----
+$noFp = Start-FpSearch 'D:\Anime\Show FP\03.mkv' @{ op_fp = 'fp\missing.fp'; op_start = 5; op_end = 95; op_search = 480 }
+Assert ($null -eq $noFp) 'missing fingerprint -> no search started'
+
+# ---- 行内注释（README 的快速开始写法） ----
+$cmtIni = Join-Path $tmp 'cmt.ini'
+[IO.File]::WriteAllText($cmtIni, "[My Show]`r`nop_end = 2:15      ; 片头时间`r`ned_start = 22:10   ; 片尾时间`r`n", (New-Object System.Text.UTF8Encoding($true)))
+$script:IniPath = $cmtIni
+Get-Rules
+$cr = Match-Rules 'D:\Anime\My Show\01.mkv'
+Assert ($cr.op_end -eq 135 -and $cr.ed_start -eq 1330) 'inline comments are stripped from values'
+
+# ---- 单集段的 apply_from 继承剧段，而不是被全局默认顶掉 ----
+$fixture3 = Join-Path $tmp 'skip3.ini'
+[IO.File]::WriteAllText($fixture3, @'
+[global]
+apply_from = 2
+
+[Show P]
+op_start = 40
+op_end = 150
+apply_from = 5
+
+[Show P\03]
+op_end = 180
+
+[Show P\04]
+op_end = 190
+apply_from = 0
+'@, (New-Object System.Text.UTF8Encoding($true)))
+$script:IniPath = $fixture3
+Get-Rules
+$r = Match-Rules 'D:\Anime\Show P\03.mkv'
+Assert ($r.op_end -eq 180 -and $r.apply_from -eq 5) 'episode section inherits the series apply_from'
+$r = Match-Rules 'D:\Anime\Show P\04.mkv'
+Assert ($r.apply_from -eq 0) 'episode section can lower apply_from to 0'
+$r = Match-Rules 'D:\Anime\Show P\10.mkv'
+Assert ($r.apply_from -eq 5) 'series apply_from survives for other episodes'
+
+# ---- 分辨率/编码标记不当集数 ----
+Assert ((Get-EpisodeNo 'D:\Anime\Show\Show - 1080p x264 - 12.mkv') -eq 12) '1080p/x264 skipped, 12 is the episode'
+Assert ((Get-EpisodeNo 'D:\Anime\Show\Show 4K HDR.mkv') -eq 0) '4K is not an episode number'
+Assert ((Get-EpisodeNo 'D:\Anime\Show\Show - 02 [1080p].mkv') -eq 2) 'episode before the resolution tag'
+
+# ---- 参考块不可能从文件起点之前开始 ----
+$r1 = New-Object 'uint32[]' 40
+for ($i = 0; $i -lt $r1.Length; $i++) { $r1[$i] = [uint32]($i + 1) }
+$c1 = New-Object 'uint32[]' 400
+for ($i = 0; $i -lt $c1.Length; $i++) { $c1[$i] = [uint32](9000 + $i) }
+$c1[0] = 2; $c1[1] = 3   # 只有 ref[1..2] 出现在候选起点，正确偏移应为 -1
+$neg = Get-FpOffset $r1 $c1
+Assert ($null -eq $neg -or $neg.offset -ge 0) 'negative offsets are rejected'
+
+# ---- 播放器进程名 ----
+$pn = Get-PlayerProcessNames
+Assert ($pn -contains 'PotPlayer64') 'full 64-bit player (PotPlayer64.exe) is probed'
+Assert ($pn -contains 'PotPlayerMini64') 'mini 64-bit player is probed'
+
+# ---- data-dir.txt 指针 ----
+$cd = Join-Path $tmp 'codedir'
+New-Item -ItemType Directory -Force -Path $cd | Out-Null
+Assert ((Resolve-DataDir $cd) -eq (Join-Path $env:LOCALAPPDATA 'PotSkip')) 'no pointer -> default data dir'
+[IO.File]::WriteAllText((Join-Path $cd 'data-dir.txt'), (Join-Path $tmp 'mydata'), (New-Object System.Text.UTF8Encoding($true)))
+Assert ((Resolve-DataDir $cd) -eq (Join-Path $tmp 'mydata')) 'data-dir.txt overrides the default'
+
+# ---- 日志脱敏：URL 里的账号密码不能落盘 ----
+Assert ((Hide-Credentials 'now-playing: http://guest:secret@192.168.6.229:5678/dav/x.mp4') -eq 'now-playing: http://***@192.168.6.229:5678/dav/x.mp4') 'credentials in URLs are redacted'
+Assert ((Hide-Credentials 'D:\Anime\Show\01.mkv') -eq 'D:\Anime\Show\01.mkv') 'plain paths are untouched'
+
+# ---- 所有脚本必须带 UTF-8 BOM（PS 5.1 无 BOM 会按 ANSI/GBK 解析，中文注释直接炸） ----
+foreach ($f in @('src\pot-skip-daemon.ps1', 'src\install.ps1', 'src\uninstall.ps1', 'tools\learn-fp.ps1', 'tests\run-tests.ps1')) {
+    $b = [IO.File]::ReadAllBytes((Join-Path $repo $f))
+    Assert ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) ($f + ' has a UTF-8 BOM')
+}
 
 Remove-Item $tmp -Recurse -Force
 Write-Output ('{0} passed, {1} failed' -f $script:pass, $script:fail)
