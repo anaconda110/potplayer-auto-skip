@@ -99,7 +99,7 @@ See [config/skip.example.ini](config/skip.example.ini) for the fully annotated t
 
 ## How it works
 
-The daemon polls PotPlayer's official SDK window messages at 400 ms: `POT_GET_TOTAL_TIME` (0x5002), `POT_GET_CURRENT_TIME` (0x5004), `POT_SET_CURRENT_TIME` (0x5005) and `POT_GET_PLAYFILE_NAME` (0x6020, full path via WM_COPYDATA — used to match the show folder). Skips trigger only when playback *naturally crosses* a boundary between two adjacent samples, so manual seeks and resumes never misfire. Seeks land on the keyframe preceding the target (standard DirectShow behavior).
+The daemon polls PotPlayer's official SDK window messages at 400 ms: `POT_GET_TOTAL_TIME` (0x5002), `POT_GET_CURRENT_TIME` (0x5004), `POT_SET_CURRENT_TIME` (0x5005) and `POT_GET_PLAYFILE_NAME` (0x6020, full path via WM_COPYDATA — used to match the show folder). Skips trigger only when playback *naturally crosses* a boundary between two adjacent samples, and only after one more sample confirms playback is still advancing — so manual seeks, a drag that lands inside the OP/ED, and resumes never misfire. Seeks land on the keyframe preceding the target (standard DirectShow behavior); a seek the player rejects (timeout, hiccup) is retried on the following ticks.
 
 ## Tests
 

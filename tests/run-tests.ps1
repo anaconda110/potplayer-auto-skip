@@ -174,6 +174,20 @@ Assert (-not (Test-NaturalCrossing 1300 1400 1200)) 'crossing: already past the 
 Assert (-not (Test-NaturalCrossing 1000 5000 1200)) 'crossing: 4s jump is a seek, not playback'
 Assert (-not (Test-NaturalCrossing 1400 1000 1200)) 'crossing: backwards never triggers'
 
+# ---- 越界二次确认：拖拽会停在越界点，自然播放会继续 ----
+$script:St = @{ armEdge = 0L; armAt = 0L }
+Assert (-not (Test-CrossingReady 1000 1400 1200)) 'crossing confirm: first sighting only arms'
+Assert (-not (Test-CrossingReady 1400 1400 1200)) 'crossing confirm: paused at the edge does not fire'
+Assert (Test-CrossingReady 1400 1800 1200) 'crossing confirm: advancing after the arm fires'
+$script:St = @{ armEdge = 0L; armAt = 0L }
+Assert (-not (Test-CrossingReady 1000 9000 1200)) 'crossing confirm: long jump (drag) never arms'
+Assert (-not (Test-CrossingReady 9000 9400 1200)) 'crossing confirm: drag never fires'
+$script:St = @{ armEdge = 0L; armAt = 0L }
+Assert (-not (Test-CrossingReady 1000 1400 1200)) 'crossing confirm: arm'
+Assert (-not (Test-CrossingReady 1400 1000 1200)) 'crossing confirm: going back below the edge disarms'
+Assert (-not (Test-CrossingReady 1000 1400 1200)) 'crossing confirm: re-arms after the backward seek'
+Assert (Test-CrossingReady 1400 1800 1200) 'crossing confirm: fires after re-arming'
+
 # ---- 单集覆盖按集数边界匹配（不是子串） ----
 $script:IniPath = $fixture
 Get-Rules
