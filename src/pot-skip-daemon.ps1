@@ -10,7 +10,9 @@
 #                             op_start, jump to op_end (skips only the OP)
 #   ed_start (+ ed_end)    -> once playback naturally crosses ed_start, jump to
 #                             ed_end (empty = near file end / next episode)
-# Manual seeks and resume-from-middle never trigger a skip.
+# Manual seeks and resume-from-middle never trigger a skip: a crossing is only
+# accepted once the next sample confirms playback is still advancing, and a
+# seek the player rejects is retried on the following ticks.
 #
 # Global hotkeys (player does not need focus; configurable in [hotkeys]):
 #   Ctrl+Alt+O          capture current time as op_end   (O = OP ends here)
@@ -214,6 +216,63 @@ function Get-TimeSeconds([string]$v) {
 # 手动拖进度条 / 断点续播（prev < 0）都不满足，所以不会误触。
 function Test-NaturalCrossing([long]$prev, [long]$cur, [long]$edge) {
     return ($prev -ge 0 -and $prev -lt $edge -and $cur -ge $edge -and ($cur - $prev) -lt 3000)
+}
+
+# 越界后还要再确认一次"仍在前进"才真正跳：手动拖动会停在越界点，自然播放会继续。
+# 代价是跳过晚一个 tick（400ms），换来拖进 OP/片尾不会被硬拽走。
+function Test-CrossingReady([long]$prev, [long]$cur, [long]$edge) {
+    $s = $script:St
+    if ($cur -lt $edge) { $s.armEdge = 0; return $false }        # 退回边界前：撤销
+    if (Test-NaturalCrossing $prev $cur $edge) {
+        $s.armEdge = $edge; $s.armAt = $cur                      # 第一次看到越界：先记账
+        return $false
+    }
+    if ($s.armEdge -ne $edge) { return $false }
+    if ($cur -le $s.armAt) { return $false }                     # 没前进（暂停 / 拖拽停下）
+    $s.armEdge = 0
+    return $true
+}
+
+# 跳转并回报真实落点：PotPlayer 会吸附到前一个关键帧，查询到的位置才可信
+function Invoke-SkipSeek([long]$target) {
+    if (-not [PotApi]::Seek($script:Pot, $target)) { return @{ ok = $false; cur = $target } }
+    $c = [PotApi]::Query($script:Pot, 0x5004)
+    if ($c -lt 0) { $c = $target }
+    return @{ ok = $true; cur = $c }
+}
+
+# 发起跳转：成功才 latch；被拒（1500ms 超时/窗口忙）就记 pending，下一 tick 节流重试。
+# $kind = 'op' | 'ed'，决定成功后置哪个 done 标志。
+function Start-Skip([long]$target, [string]$kind, [string]$label) {
+    $script:St.skipKind = $kind
+    $script:St.skipTarget = $target
+    $script:St.skipTries = 0
+    $script:St.lastSeekTry = [datetime]::Now
+    $r = Invoke-SkipSeek $target
+    if ($r.ok) {
+        if ($kind -eq 'op') { $script:St.opStartDone = $true } else { $script:St.edDone = $true }
+        $script:St.skipPending = $false
+        Write-Log ('{0}: -> {1}' -f $label, (Format-Sec ($target / 1000)))
+    } else {
+        $script:St.skipPending = $true
+        Write-Log ('{0}: seek rejected, retry next tick' -f $label)
+    }
+    return $r.cur
+}
+
+# 重试上一 tick 被拒的跳转
+function Resume-Skip {
+    $script:St.lastSeekTry = [datetime]::Now
+    $script:St.skipTries = [int]$script:St.skipTries + 1
+    $r = Invoke-SkipSeek $script:St.skipTarget
+    if ($r.ok) {
+        if ($script:St.skipKind -eq 'op') { $script:St.opStartDone = $true } else { $script:St.edDone = $true }
+        $script:St.skipPending = $false
+        Write-Log ('skip-retry: -> {0} ok after {1} tries' -f (Format-Sec ($script:St.skipTarget / 1000)), $script:St.skipTries)
+    } elseif (($script:St.skipTries % 5) -eq 0) {
+        Write-Log ('skip-retry: still rejected ({0} tries)' -f $script:St.skipTries)
+    }
+    return $r.cur
 }
 
 function Format-Sec([double]$s) {
@@ -872,7 +931,7 @@ $timer.add_Tick({
 
         if (-not $script:St -or $script:St.path -cne $fname) {
             if ($script:St -and $script:St.fp) { Stop-FpSearch $script:St.fp }
-            $script:St = @{ path = $fname; opPending = $true; lastOpTry = [datetime]::MinValue; openedAt = [datetime]::Now; edDone = $false; opStartDone = $false; prevCur = -1L; opDet = $null; opDetTried = $false; fp = $null; fpReported = $false; epGateLogged = $false }
+            $script:St = @{ path = $fname; opPending = $true; lastOpTry = [datetime]::MinValue; openedAt = [datetime]::Now; edDone = $false; opStartDone = $false; prevCur = -1L; opDet = $null; opDetTried = $false; fp = $null; fpReported = $false; epGateLogged = $false; skipPending = $false; skipKind = ''; skipTarget = 0L; skipTries = 0; lastSeekTry = [datetime]::MinValue; armEdge = 0L; armAt = 0L }
             Write-Log ('now-playing: ' + $fname)
         }
 
@@ -888,6 +947,11 @@ $timer.add_Tick({
                 Write-Log ('apply_from gate: no episode number in "{0}" -> auto-skip off unless apply_from=1' -f [IO.Path]::GetFileName($fname))
             }
             $script:St.prevCur = $cur; return
+        }
+
+        # 上一 tick 的跳转被播放器拒了（1500ms 超时 / 窗口忙）：节流重试，成功再 latch
+        if ($script:St.skipPending -and ([datetime]::Now - $script:St.lastSeekTry).TotalMilliseconds -gt 800) {
+            $cur = Resume-Skip
         }
 
         # --- 片头 C：指纹定位（op_fp 存在时，自动适应冷开场长度；ffmpeg 异步解码，不阻塞轮询） ---
@@ -914,11 +978,7 @@ $timer.add_Tick({
                 $oeMs = [long]($rule.op_end * 1000)
                 if ($rule.op_start -gt 0 -and $rule.op_end -gt $rule.op_start -and -not $script:St.opStartDone -and
                     $cur -ge $osMs -and $cur -lt ($oeMs - 800)) {
-                    if ([PotApi]::Seek($script:Pot, $oeMs)) {
-                        Write-Log ('skip-op-late: {0} -> {1} ({2})' -f (Format-Sec ($cur / 1000)), (Format-Sec ($oeMs / 1000)), [IO.Path]::GetFileName($fname))
-                    }
-                    $script:St.opStartDone = $true
-                    $cur = $oeMs
+                    $cur = Start-Skip $oeMs 'op' 'skip-op-late'
                 }
             }
         }
@@ -930,11 +990,7 @@ $timer.add_Tick({
             if ($cur -lt ($oss - 500)) {
                 # 还没到 OP：继续放（冷开场照常播）
             } elseif ($cur -lt ($oee - 800)) {
-                if ([PotApi]::Seek($script:Pot, $oee)) {
-                    Write-Log ('skip-op-fp: {0} -> {1} ({2})' -f (Format-Sec ($cur / 1000)), (Format-Sec ($oee / 1000)), [IO.Path]::GetFileName($fname))
-                }
-                $script:St.opStartDone = $true
-                $cur = $oee
+                $cur = Start-Skip $oee 'op' 'skip-op-fp'
             } else {
                 Write-Log ('op-detect late: window {0}-{1}, now {2} -> skip forfeited ({3})' -f (Format-Sec ($oss / 1000)), (Format-Sec ($oee / 1000)), (Format-Sec ($cur / 1000)), [IO.Path]::GetFileName($fname))
                 $script:St.opStartDone = $true
@@ -963,34 +1019,30 @@ $timer.add_Tick({
         # --- 片头 B：有 op_start 时，冷开正常播，自然播放越过 op_start 才跳到 op_end（只跳 OP，保留冷开） ---
         if (-not $script:St.opDet -and -not $fpPending -and $rule.op_start -gt 0 -and $rule.op_end -gt $rule.op_start -and -not $script:St.opStartDone) {
             $oss = [long]($rule.op_start * 1000)
-            if (Test-NaturalCrossing $script:St.prevCur $cur $oss) {
-                $script:St.opStartDone = $true
+            if (Test-CrossingReady $script:St.prevCur $cur $oss) {
                 $target = [long]($rule.op_end * 1000)
                 if ($cur -lt ($target - 800)) {
-                    if ([PotApi]::Seek($script:Pot, $target)) {
-                        Write-Log ('skip-op: {0} -> {1} ({2})' -f (Format-Sec $rule.op_start), (Format-Sec $rule.op_end), [IO.Path]::GetFileName($fname))
-                    }
+                    $cur = Start-Skip $target 'op' 'skip-op'
+                } else {
+                    $script:St.opStartDone = $true   # 已经到位，不用跳
                 }
-                $cur = $target
             }
         }
 
         # --- 片尾：自然播放越过 ed_start 才触发（手动拖动/续播不误触） ---
         if ($rule.ed_start -gt 0 -and -not $script:St.edDone) {
             $eds = [long]($rule.ed_start * 1000)
-            if (Test-NaturalCrossing $script:St.prevCur $cur $eds) {
-                $script:St.edDone = $true
+            if (Test-CrossingReady $script:St.prevCur $cur $eds) {
                 if ($rule.ed_end -gt $rule.ed_start) {
                     $target = [long][math]::Min($rule.ed_end * 1000, $total - 600)
                 } else {
                     $target = [long]($total - 1000)
                 }
                 if ($cur -lt ($target - 500)) {
-                    if ([PotApi]::Seek($script:Pot, $target)) {
-                        Write-Log ('skip-ed: -> {0} ({1})' -f (Format-Sec ($target / 1000)), [IO.Path]::GetFileName($fname))
-                    }
+                    $cur = Start-Skip $target 'ed' 'skip-ed'
+                } else {
+                    $script:St.edDone = $true   # 已经到位，不用跳
                 }
-                $cur = $target
             }
         }
 
@@ -999,17 +1051,13 @@ $timer.add_Tick({
             $remain = $total - $cur
             # 同样只认自然播放越进片尾：暂停在结尾附近、手动拖进片尾、续播落在片尾都不触发
             $edge = [long]($total - $rule.ed_from_end * 1000)
-            if ($remain -gt 1200 -and (Test-NaturalCrossing $script:St.prevCur $cur $edge)) {
+            if ($remain -gt 1200 -and (Test-CrossingReady $script:St.prevCur $cur $edge)) {
                 if ($rule.ed_end -gt 0) {
                     $target = [long][math]::Min($rule.ed_end * 1000, $total - 600)
                 } else {
                     $target = [long]($total - 700)
                 }
-                if ([PotApi]::Seek($script:Pot, $target)) {
-                    Write-Log ('skip-ed-tail: remain {0} -> {1} ({2})' -f (Format-Sec ($remain / 1000)), (Format-Sec ($target / 1000)), [IO.Path]::GetFileName($fname))
-                }
-                $script:St.edDone = $true
-                $cur = $target
+                $cur = Start-Skip $target 'ed' ('skip-ed-tail (remain {0})' -f (Format-Sec ($remain / 1000)))
             }
         }
 
