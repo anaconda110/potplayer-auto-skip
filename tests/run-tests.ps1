@@ -77,6 +77,17 @@ Assert ($null -ne $r -and $r.op_end -eq 150) 'matching is case-insensitive'
 $r = Match-Rules 'D:\Nowhere\x.mkv'
 Assert ($null -eq $r) 'unknown file -> no rule'
 
+# ---- WebDAV/HTTP：now-playing 是 URL（/ 分隔、percent-encoded、带查询串） ----
+$url = 'http://u:p@192.168.6.229:5678/dav/Anime/Show%20A/S01E01.mp4?WithCaption'
+$r = Match-Rules $url
+Assert ($null -ne $r -and $r.op_end -eq 150) 'URL path matches a series (decoded, / separators, query stripped)'
+$r = Match-Rules 'http://h/dav/Anime/Show%20A/Show%20A%20-%20S01E03.mkv'
+Assert ($null -ne $r -and $r.op_end -eq 180) 'URL path still gets the episode override'
+Assert ((Get-SeriesName 'http://u:p@h/dav/%E4%BB%99%E9%80%86/S01E169.mp4?WithCaption') -eq '仙逆') 'series name from a URL is decoded'
+Assert ((Get-EpisodeNo 'http://u:p@h/dav/%E4%BB%99%E9%80%86/S01E169.mp4?WithCaption') -eq 169) 'episode number from a URL'
+Assert ((ConvertTo-MatchPath 'D:\Anime\Show A\01.mkv') -eq 'D:\Anime\Show A\01.mkv') 'local paths are left alone'
+Assert ((ConvertTo-MatchPath '\\nas\share\Show A\01.mkv') -eq '\\nas\share\Show A\01.mkv') 'UNC paths are left alone'
+
 # ---- episode number parsing ----
 Assert ((Get-EpisodeNo 'D:\Anime\Show\S01E22.mkv') -eq 22) 'S01E22 -> 22 (season digits are not the episode)'
 Assert ((Get-EpisodeNo 'D:\Anime\Show\Show.S01E05.1080p.mkv') -eq 5) 'Show.S01E05.1080p -> 5'

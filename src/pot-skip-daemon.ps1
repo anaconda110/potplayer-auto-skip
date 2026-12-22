@@ -527,6 +527,21 @@ function Save-IniValue([string]$path, [string]$section, [string]$key, [string]$v
 }
 
 # ---------- 规则 ----------
+# PotPlayer 播 WebDAV/HTTP 时 now-playing 是完整 URL：分隔符是 /，中文等非 ASCII
+# 目录名是 percent-encoded（%E4%BB%99%E9%80%86），还可能带 ?WithCaption 查询串。
+# 节名匹配和剧名推断都按本地路径写（\节名\），不归一化的话这些剧一条规则都匹配不上，
+# 而且热键校准会把 %E4%BB%99%E9%80%86 当成剧名写进 ini，永远匹配不到自己。
+function ConvertTo-MatchPath([string]$path) {
+    if ([string]::IsNullOrEmpty($path)) { return '' }
+    $p = $path
+    if ($p -match '^[A-Za-z][A-Za-z0-9+.-]*://') {
+        $i = $p.IndexOf('?')
+        if ($i -ge 0) { $p = $p.Substring(0, $i) }
+        try { $p = [Uri]::UnescapeDataString($p) } catch {}
+    }
+    return $p.Replace('/', '\')
+}
+
 function Get-Rules {
     $ini = Read-IniFile $script:IniPath
     $script:GlobalEnabled = $true
@@ -570,7 +585,8 @@ function Get-Rules {
 }
 
 function Match-Rules([string]$path) {
-    $pl = $path.ToLower()
+    $mp = ConvertTo-MatchPath $path
+    $pl = $mp.ToLower()
     $best = $null
     $bestLen = -1
     foreach ($r in $script:Rules) {
@@ -578,7 +594,7 @@ function Match-Rules([string]$path) {
         if ($pl.Contains($pat) -and $r.section.Length -gt $bestLen) { $best = $r; $bestLen = $r.section.Length }
     }
     if ($best) {
-        $fn = [IO.Path]::GetFileName($path).ToLower()
+        $fn = [IO.Path]::GetFileName($mp).ToLower()
         $epBest = $null
         $ebl = -1
         foreach ($e in $script:EpRules) {
@@ -614,6 +630,7 @@ function Match-SeriesSection([string]$path) {
 
 # 从文件路径推断"剧名"（root 下第一级目录；否则上级目录）
 function Get-SeriesName([string]$path) {
+    $path = ConvertTo-MatchPath $path
     $root = $script:IniRoot
     if ($root -and $path.ToLower().StartsWith($root.ToLower() + '\')) {
         $rest = $path.Substring($root.Length + 1)
@@ -627,7 +644,7 @@ function Get-SeriesName([string]$path) {
 }
 
 function Get-EpisodeNo([string]$path) {
-    $base = [IO.Path]::GetFileNameWithoutExtension($path)
+    $base = [IO.Path]::GetFileNameWithoutExtension((ConvertTo-MatchPath $path))
     # SxxExx 优先：S01E22 里的 E22 才是集数，season 的 01 不是
     # （老实现取第一个数字，S01E22 会得到 1，配合 apply_from=2 等于永不自跳）
     $m = [regex]::Match($base, '(?i)(?:^|[^0-9A-Za-z])S\d{1,2}[\s._-]*E(?:P)?[\s._-]*(\d{1,4})(?!\d)')
